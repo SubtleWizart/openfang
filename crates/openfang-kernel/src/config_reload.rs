@@ -163,6 +163,14 @@ pub fn build_reload_plan(old: &KernelConfig, new: &KernelConfig) -> ReloadPlan {
             .push("memory config changed".to_string());
     }
 
+    // Tool timeouts are resolved when an agent loop starts, so changes need a
+    // restart rather than a hot action.
+    if field_changed(&old.tool_timeouts, &new.tool_timeouts) {
+        plan.restart_required = true;
+        plan.restart_reasons
+            .push("tool_timeouts changed".to_string());
+    }
+
     // Default model — hot-reloadable (just swap config fields, new agents pick it up)
     if field_changed(&old.default_model, &new.default_model) {
         plan.hot_actions.push(HotAction::UpdateDefaultModel);
@@ -460,6 +468,19 @@ mod tests {
         let plan = build_reload_plan(&a, &b);
         assert!(!plan.restart_required);
         assert!(plan.hot_actions.contains(&HotAction::UpdateCronConfig));
+    }
+
+    #[test]
+    fn test_tool_timeouts_require_restart() {
+        let a = default_cfg();
+        let mut b = default_cfg();
+        b.tool_timeouts.agent_secs = 7200;
+        let plan = build_reload_plan(&a, &b);
+        assert!(plan.restart_required);
+        assert!(plan
+            .restart_reasons
+            .iter()
+            .any(|reason| reason.contains("tool_timeouts")));
     }
 
     #[test]

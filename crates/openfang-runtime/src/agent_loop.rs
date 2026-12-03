@@ -18,6 +18,7 @@ use openfang_memory::session::Session;
 use openfang_memory::MemorySubstrate;
 use openfang_skills::registry::SkillRegistry;
 use openfang_types::agent::{AgentManifest, FallbackModel};
+use openfang_types::config::ToolTimeoutConfig;
 use openfang_types::error::{OpenFangError, OpenFangResult};
 use openfang_types::memory::{Memory, MemoryFilter, MemorySource};
 use openfang_types::message::{
@@ -42,15 +43,17 @@ const BASE_RETRY_DELAY_MS: u64 = 1000;
 
 /// Default timeout for individual tool executions (seconds).
 /// Raised from 60s to 120s for browser automation and long-running builds.
-/// Overridable via `OPENFANG_TOOL_TIMEOUT_SECS` env var. Set to `0` to disable
-/// the timeout entirely (useful for slow local inference like vLLM on old GPUs).
+/// Overridable via `[tool_timeouts] default_secs` in `config.toml` or the
+/// `OPENFANG_TOOL_TIMEOUT_SECS` env var. Set to `0` to disable the timeout
+/// entirely (useful for slow local inference like vLLM on old GPUs).
 const TOOL_TIMEOUT_SECS: u64 = 120;
 
 /// Default timeout for inter-agent tool calls (seconds).
 /// Agent delegation (agent_send, agent_spawn) can involve a full agent loop on the
 /// target, so these need a significantly longer timeout than regular tools.
-/// Overridable via `OPENFANG_AGENT_TOOL_TIMEOUT_SECS` env var. Set to `0` to
-/// disable (issue #1125: slow vLLM rigs running Hands need unbounded waits).
+/// Overridable via `[tool_timeouts] agent_secs` in `config.toml` or the
+/// `OPENFANG_AGENT_TOOL_TIMEOUT_SECS` env var. Set to `0` to disable
+/// (issue #1125: slow vLLM rigs running Hands need unbounded waits).
 const AGENT_TOOL_TIMEOUT_SECS: u64 = 600;
 
 /// Parse a u64 env var, returning `None` when unset or unparseable so the
@@ -62,17 +65,23 @@ fn env_timeout_secs(var: &str) -> Option<u64> {
 /// Returns the appropriate timeout duration for a given tool name.
 /// Inter-agent calls get a longer timeout since they may trigger full agent loops.
 ///
-/// Returns `None` when the operator opted out by setting the relevant env var
-/// to `0`. In that case the tool runs with no upper bound, which is what users
-/// on slow local inference (vLLM on old GPUs) want for Hands and inter-agent
-/// delegation (issue #1125).
-fn tool_timeout_for(tool_name: &str) -> Option<Duration> {
-    let secs = match tool_name {
-        "agent_send" | "agent_spawn" => {
-            env_timeout_secs("OPENFANG_AGENT_TOOL_TIMEOUT_SECS").unwrap_or(AGENT_TOOL_TIMEOUT_SECS)
-        }
-        _ => env_timeout_secs("OPENFANG_TOOL_TIMEOUT_SECS").unwrap_or(TOOL_TIMEOUT_SECS),
+/// Precedence (highest to lowest): the relevant `OPENFANG_*_TIMEOUT_SECS` env
+/// var, the `[tool_timeouts]` section in `config.toml`, then the compiled-in
+/// default. A value of `0` disables the timeout (issue #1125).
+fn tool_timeout_for(tool_name: &str, config: Option<&ToolTimeoutConfig>) -> Option<Duration> {
+    let (env_var, default_secs) = match tool_name {
+        "agent_send" | "agent_spawn" => (
+            "OPENFANG_AGENT_TOOL_TIMEOUT_SECS",
+            config
+                .map(|c| c.agent_secs)
+                .unwrap_or(AGENT_TOOL_TIMEOUT_SECS),
+        ),
+        _ => (
+            "OPENFANG_TOOL_TIMEOUT_SECS",
+            config.map(|c| c.default_secs).unwrap_or(TOOL_TIMEOUT_SECS),
+        ),
     };
+    let secs = env_timeout_secs(env_var).unwrap_or(default_secs);
     if secs == 0 {
         None
     } else {
@@ -312,6 +321,7 @@ pub async fn run_agent_loop(
     context_window_tokens: Option<usize>,
     process_manager: Option<&crate::process_manager::ProcessManager>,
     user_content_blocks: Option<Vec<ContentBlock>>,
+    tool_timeouts: Option<&ToolTimeoutConfig>,
 ) -> OpenFangResult<AgentLoopResult> {
     info!(agent = %manifest.name, "Starting agent loop");
 
@@ -925,7 +935,7 @@ pub async fn run_agent_loop(
 
                     // Timeout-wrapped execution. `tool_timeout_for` returns None
                     // when the operator disabled the timeout (issue #1125).
-                    let timeout_opt = tool_timeout_for(&tool_call.name);
+                    let timeout_opt = tool_timeout_for(&tool_call.name, tool_timeouts);
                     let exec_fut = tool_runner::execute_tool(
                         &tool_call.id,
                         &tool_call.name,
@@ -1540,6 +1550,7 @@ pub async fn run_agent_loop_streaming(
     context_window_tokens: Option<usize>,
     process_manager: Option<&crate::process_manager::ProcessManager>,
     user_content_blocks: Option<Vec<ContentBlock>>,
+    tool_timeouts: Option<&ToolTimeoutConfig>,
 ) -> OpenFangResult<AgentLoopResult> {
     info!(agent = %manifest.name, "Starting streaming agent loop");
 
@@ -2134,7 +2145,7 @@ pub async fn run_agent_loop_streaming(
 
                     // Timeout-wrapped execution. `tool_timeout_for` returns None
                     // when the operator disabled the timeout (issue #1125).
-                    let timeout_opt = tool_timeout_for(&tool_call.name);
+                    let timeout_opt = tool_timeout_for(&tool_call.name, tool_timeouts);
                     let exec_fut = tool_runner::execute_tool(
                         &tool_call.id,
                         &tool_call.name,
@@ -3479,59 +3490,83 @@ mod tests {
     /// to disable or extend the inter-agent timeout via env var.
     #[test]
     fn test_tool_timeout_for_agent_tools() {
-        // Baseline: no env overrides → compiled-in defaults.
+        let config = ToolTimeoutConfig {
+            default_secs: 90,
+            agent_secs: 900,
+        };
+
+        // Baseline: no env overrides, no config → compiled-in defaults.
         std::env::remove_var("OPENFANG_AGENT_TOOL_TIMEOUT_SECS");
         std::env::remove_var("OPENFANG_TOOL_TIMEOUT_SECS");
         assert_eq!(
-            tool_timeout_for("agent_send"),
+            tool_timeout_for("agent_send", None),
             Some(Duration::from_secs(600))
         );
         assert_eq!(
-            tool_timeout_for("agent_spawn"),
+            tool_timeout_for("agent_spawn", None),
             Some(Duration::from_secs(600))
         );
         assert_eq!(
-            tool_timeout_for("file_read"),
+            tool_timeout_for("file_read", None),
             Some(Duration::from_secs(120))
         );
         assert_eq!(
-            tool_timeout_for("shell_exec"),
+            tool_timeout_for("shell_exec", None),
             Some(Duration::from_secs(120))
         );
 
-        // Override: set to 0 → timeout disabled.
-        std::env::set_var("OPENFANG_AGENT_TOOL_TIMEOUT_SECS", "0");
-        std::env::set_var("OPENFANG_TOOL_TIMEOUT_SECS", "0");
-        assert_eq!(tool_timeout_for("agent_send"), None);
-        assert_eq!(tool_timeout_for("agent_spawn"), None);
-        assert_eq!(tool_timeout_for("file_read"), None);
+        // Config values are honored when no env override is set.
+        assert_eq!(
+            tool_timeout_for("agent_send", Some(&config)),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(
+            tool_timeout_for("file_read", Some(&config)),
+            Some(Duration::from_secs(90))
+        );
 
-        // Override: custom positive values are honored verbatim.
+        // Env vars take precedence over config.
         std::env::set_var("OPENFANG_AGENT_TOOL_TIMEOUT_SECS", "1800");
         std::env::set_var("OPENFANG_TOOL_TIMEOUT_SECS", "300");
         assert_eq!(
-            tool_timeout_for("agent_send"),
+            tool_timeout_for("agent_send", Some(&config)),
             Some(Duration::from_secs(1800))
         );
         assert_eq!(
-            tool_timeout_for("file_read"),
+            tool_timeout_for("file_read", Some(&config)),
             Some(Duration::from_secs(300))
         );
 
-        // Override: unparseable values fall back to compiled-in defaults.
+        // Unparseable env values fall back to config, then to defaults.
         std::env::set_var("OPENFANG_AGENT_TOOL_TIMEOUT_SECS", "not-a-number");
         std::env::set_var("OPENFANG_TOOL_TIMEOUT_SECS", "");
         assert_eq!(
-            tool_timeout_for("agent_send"),
-            Some(Duration::from_secs(600))
+            tool_timeout_for("agent_send", Some(&config)),
+            Some(Duration::from_secs(900))
         );
         assert_eq!(
-            tool_timeout_for("file_read"),
+            tool_timeout_for("file_read", Some(&config)),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            tool_timeout_for("file_read", None),
             Some(Duration::from_secs(120))
         );
 
+        // 0 disables the timeout, from either env or config.
+        std::env::set_var("OPENFANG_AGENT_TOOL_TIMEOUT_SECS", "0");
+        std::env::set_var("OPENFANG_TOOL_TIMEOUT_SECS", "0");
+        assert_eq!(tool_timeout_for("agent_send", Some(&config)), None);
+        assert_eq!(tool_timeout_for("file_read", Some(&config)), None);
+
         std::env::remove_var("OPENFANG_AGENT_TOOL_TIMEOUT_SECS");
         std::env::remove_var("OPENFANG_TOOL_TIMEOUT_SECS");
+        let disabled = ToolTimeoutConfig {
+            default_secs: 0,
+            agent_secs: 0,
+        };
+        assert_eq!(tool_timeout_for("agent_send", Some(&disabled)), None);
+        assert_eq!(tool_timeout_for("file_read", Some(&disabled)), None);
     }
 
     #[test]
@@ -3821,6 +3856,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Loop should complete without error");
@@ -3874,6 +3910,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Loop should complete without error");
@@ -3929,6 +3966,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Loop should complete without error");
@@ -3982,6 +4020,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Loop should complete without error");
@@ -4028,6 +4067,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Streaming loop should complete without error");
@@ -4152,6 +4192,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Loop should recover via retry");
@@ -4199,6 +4240,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Loop should complete with fallback");
@@ -4254,6 +4296,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Streaming loop should complete without error");
@@ -5230,6 +5273,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Agent loop should complete");
@@ -5285,6 +5329,7 @@ mod tests {
             &memory,
             driver,
             &tools,
+            None,
             None,
             None,
             None,
@@ -5372,6 +5417,7 @@ mod tests {
             None,
             None,
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Normal loop should complete");
@@ -5435,6 +5481,7 @@ mod tests {
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
+            None, // tool_timeouts
         )
         .await
         .expect("Streaming loop should complete");

@@ -15,6 +15,7 @@ Complete reference for `config.toml`, covering every configurable field in the O
   - [\[default\_model\]](#default_model)
   - [\[memory\]](#memory)
   - [\[network\]](#network)
+  - [\[tool\_timeouts\]](#tool_timeouts)
   - [\[web\]](#web)
   - [\[channels\]](#channels)
   - [\[\[mcp\_servers\]\]](#mcp_servers)
@@ -131,6 +132,11 @@ bootstrap_peers = []
 mdns_enabled = true
 max_peers = 50
 shared_secret = ""                   # Required when network_enabled = true
+
+# --- Tool Timeouts ---
+[tool_timeouts]
+default_secs = 120                   # Regular tools (0 disables the timeout)
+agent_secs = 600                     # Inter-agent tools (e.g. 7200 for slow local models)
 
 # --- Web Tools ---
 [web]
@@ -377,6 +383,29 @@ shared_secret = "my-cluster-secret"
 | `mdns_enabled` | bool | `true` | Enable mDNS for automatic local network peer discovery. |
 | `max_peers` | u32 | `50` | Maximum number of simultaneously connected peers. |
 | `shared_secret` | string | `""` (empty) | Pre-shared secret for OFP HMAC-SHA256 mutual authentication. **Required** when `network_enabled = true`. Both sides must use the same secret. Redacted in logs. |
+
+---
+
+### `[tool_timeouts]`
+
+Controls how long tool executions may run before they are cancelled. Both
+values are in seconds. Setting a value to `0` disables the timeout for that
+class of tool, letting it run until it finishes on its own.
+
+```toml
+[tool_timeouts]
+default_secs = 120
+agent_secs = 600
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `default_secs` | u64 | `120` | Timeout for regular tools (browser, shell, file operations, etc.). |
+| `agent_secs` | u64 | `600` | Timeout for inter-agent tools (`agent_send`, `agent_spawn`), which may run a full agent loop on the target. Raise this for slow local inference (for example `7200`). |
+
+The `OPENFANG_TOOL_TIMEOUT_SECS` and `OPENFANG_AGENT_TOOL_TIMEOUT_SECS` env
+vars take precedence over these values. Changes require a restart; this
+section is not hot-reloaded.
 
 ---
 

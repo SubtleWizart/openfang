@@ -2378,6 +2378,7 @@ impl OpenFangKernel {
                 ctx_window,
                 Some(&kernel_clone.process_manager),
                 content_blocks,
+                Some(&kernel_clone.config.tool_timeouts),
             )
             .await;
 
@@ -2969,6 +2970,7 @@ impl OpenFangKernel {
             ctx_window,
             Some(&self.process_manager),
             content_blocks,
+            Some(&self.config.tool_timeouts),
         )
         .await
         .map_err(KernelError::OpenFang)?;
