@@ -89,6 +89,39 @@ impl Default for ProbeCache {
     }
 }
 
+/// Environment variable holding the optional API key for a local provider.
+fn local_provider_api_key_env(provider: &str) -> Option<&'static str> {
+    match provider.to_lowercase().as_str() {
+        "lmstudio" => Some("LMSTUDIO_API_KEY"),
+        "vllm" => Some("VLLM_API_KEY"),
+        "lemonade" => Some("LEMONADE_API_KEY"),
+        "ollama" => Some("OLLAMA_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Read the optional API key for a local provider.
+///
+/// LM Studio also accepts `LM_API_TOKEN` (the name used by its own docs), so
+/// fall back to that when `LMSTUDIO_API_KEY` is unset.
+fn local_provider_api_key(provider: &str) -> Option<String> {
+    fn read(var: &str) -> Option<String> {
+        std::env::var(var)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    let var = local_provider_api_key_env(provider)?;
+    read(var).or_else(|| {
+        if provider.eq_ignore_ascii_case("lmstudio") {
+            read("LM_API_TOKEN")
+        } else {
+            None
+        }
+    })
+}
+
 /// Probe a provider's health by hitting its model listing endpoint.
 ///
 /// - **Ollama**: `GET {base_url_root}/api/tags` → parses `.models[].name`
@@ -129,7 +162,14 @@ pub async fn probe_provider(provider: &str, base_url: &str) -> ProbeResult {
         (format!("{trimmed}/models"), false)
     };
 
-    let resp = match client.get(&url).send().await {
+    // Local servers may still require a bearer token (LM Studio's API token
+    // mode, vLLM --api-key, etc.). Send it when configured.
+    let mut request = client.get(&url);
+    if let Some(key) = local_provider_api_key(provider) {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+
+    let resp = match request.send().await {
         Ok(r) => r,
         Err(e) => {
             return ProbeResult {
@@ -362,5 +402,24 @@ mod tests {
         let cache = ProbeCache::default();
         assert!(cache.get("anything").is_none());
         assert_eq!(cache.ttl, Duration::from_secs(PROBE_CACHE_TTL_SECS));
+    }
+
+    #[test]
+    fn test_local_provider_api_key_env_mapping() {
+        assert_eq!(
+            local_provider_api_key_env("lmstudio"),
+            Some("LMSTUDIO_API_KEY")
+        );
+        assert_eq!(
+            local_provider_api_key_env("LMStudio"),
+            Some("LMSTUDIO_API_KEY")
+        );
+        assert_eq!(local_provider_api_key_env("vllm"), Some("VLLM_API_KEY"));
+        assert_eq!(
+            local_provider_api_key_env("lemonade"),
+            Some("LEMONADE_API_KEY")
+        );
+        assert_eq!(local_provider_api_key_env("ollama"), Some("OLLAMA_API_KEY"));
+        assert_eq!(local_provider_api_key_env("openai"), None);
     }
 }
