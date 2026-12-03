@@ -1822,7 +1822,7 @@
 
                   <div class="form-group">
                     <label>Cron Expression</label>
-                    <input class="form-input" x-model="newJob.cron" placeholder="0 9 * * 1-5" style="font-family:monospace" :disabled="editingJobId && newJob.scheduleKind !== 'cron'">
+                    <input class="form-input" x-model="newJob.cron" placeholder="0 9 * * 1-5" style="font-family:monospace" :disabled="editingJobId !== '' && newJob.scheduleKind !== 'cron'">
                     <div class="text-xs text-dim mt-1" x-show="newJob.cron && (!editingJobId || newJob.scheduleKind === 'cron')" x-text="describeCron(newJob.cron)"></div>
                     <div class="text-xs text-dim mt-1" x-show="!editingJobId">Format: <code>minute hour day-of-month month day-of-week</code></div>
                     <div class="text-xs text-dim mt-1" x-show="editingJobId && newJob.scheduleKind !== 'cron'">This job uses a non-cron schedule (<span x-text="newJob.scheduleKind"></span>); the schedule is kept unchanged — only name, message, status and targets are editable.</div>
@@ -1855,7 +1855,7 @@
 
                   <div class="form-group">
                     <label>Message to Send</label>
-                    <textarea class="form-textarea" x-model="newJob.message" placeholder="Generate and email the daily status report..." rows="3" :disabled="editingJobId && newJob.actionKind !== 'agent_turn'"></textarea>
+                    <textarea class="form-textarea" x-model="newJob.message" placeholder="Generate and email the daily status report..." rows="3" :disabled="editingJobId !== '' && newJob.actionKind !== 'agent_turn'"></textarea>
                     <div class="text-xs text-dim mt-1" x-show="!editingJobId || newJob.actionKind === 'agent_turn'">The message sent to the agent each time this job runs.</div>
                     <div class="text-xs text-dim mt-1" x-show="editingJobId && newJob.actionKind !== 'agent_turn'">This job runs a <span x-text="newJob.actionKind"></span> action, not an agent turn — the message is not editable.</div>
                   </div>
