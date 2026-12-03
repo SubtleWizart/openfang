@@ -666,7 +666,8 @@ function chatPage() {
                 expanded: true,
                 input: t.input || '',
                 result: t.result || '',
-                is_error: !!t.is_error
+                is_error: !!t.is_error,
+                _audioAutoplay: false
               };
               if (t.name === 'text_to_speech' && t.result) {
                 try {
@@ -940,6 +941,20 @@ function chatPage() {
                   try {
                     var ttsResult = JSON.parse(data.result);
                     if (ttsResult.saved_to) {
+                      // Only the newest live TTS result autoplays. Pause any
+                      // card audio already playing and clear older autoplay
+                      // flags so re-renders cannot restart them.
+                      for (var mi = 0; mi < this.messages.length; mi++) {
+                        var mtools = this.messages[mi].tools || [];
+                        for (var ti = 0; ti < mtools.length; ti++) {
+                          mtools[ti]._audioAutoplay = false;
+                        }
+                      }
+                      var playingAudio = document.querySelectorAll('audio');
+                      for (var ai = 0; ai < playingAudio.length; ai++) {
+                        try { playingAudio[ai].pause(); } catch(e) { /* ignore */ }
+                      }
+
                       lastMsg3.tools[ri]._audioFile = ttsResult.saved_to;
                       lastMsg3.tools[ri]._audioDuration = ttsResult.duration_estimate_ms;
                       var audioName = String(ttsResult.saved_to).split(/[\\/]/).pop();
@@ -947,6 +962,7 @@ function chatPage() {
                         lastMsg3.tools[ri]._audioUrl = '/api/agents/' +
                           encodeURIComponent(this.currentAgent.id) +
                           '/output/' + encodeURIComponent(audioName);
+                        lastMsg3.tools[ri]._audioAutoplay = true;
                       }
                     }
                   } catch(e) { /* not JSON */ }

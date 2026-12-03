@@ -664,7 +664,7 @@
                                     <span class="text-xs" x-text="'Audio: ' + decodeURIComponent(tool._audioUrl.split('/').pop())"></span>
                                     <span class="text-xs text-dim" x-show="tool._audioDuration" x-text="'~' + Math.round((tool._audioDuration || 0) / 1000) + 's'"></span>
                                   </div>
-                                  <audio controls autoplay preload="metadata" :src="tool._audioUrl" style="width:100%;max-width:360px"></audio>
+                                  <audio controls :autoplay="tool._audioAutoplay === true" preload="metadata" :src="tool._audioUrl" style="width:100%;max-width:360px"></audio>
                                 </div>
                               </div>
                             </template>
