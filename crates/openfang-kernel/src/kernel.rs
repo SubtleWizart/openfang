@@ -546,6 +546,59 @@ fn gethostname() -> Option<String> {
     }
 }
 
+/// Resolve generic local-provider placeholder model IDs to a real model
+/// discovered from the provider's model listing.
+///
+/// `lmstudio-local` and `vllm-local` are builtin catalog entries, not actual
+/// model IDs. Sending them to a server that hosts multiple models makes the
+/// provider unable to route the request. When the catalog has discovered real
+/// models for the provider, use the first one.
+fn resolve_placeholder_model(
+    manifest: &mut AgentManifest,
+    catalog: &openfang_runtime::model_catalog::ModelCatalog,
+) {
+    let placeholder = manifest.model.model.as_str();
+    let provider = manifest.model.provider.as_str();
+    let is_placeholder = matches!(
+        (provider, placeholder),
+        ("lmstudio", "lmstudio-local") | ("vllm", "vllm-local")
+    );
+    if !is_placeholder {
+        return;
+    }
+
+    let discovered: Vec<String> = catalog
+        .list_models()
+        .iter()
+        .filter(|m| {
+            m.provider == provider
+                && m.tier == openfang_types::model_catalog::ModelTier::Local
+                && m.id != placeholder
+        })
+        .map(|m| m.id.clone())
+        .collect();
+
+    if let Some(actual) = discovered.first() {
+        warn!(
+            agent = %manifest.name,
+            placeholder = placeholder,
+            resolved = actual,
+            "Configured model '{placeholder}' is a generic placeholder for {provider}. \
+             Using discovered model '{actual}'. Set an explicit model name in your agent config."
+        );
+        manifest.model.model.clone_from(actual);
+    } else {
+        warn!(
+            agent = %manifest.name,
+            placeholder = placeholder,
+            provider = provider,
+            "Provider '{provider}' is configured with placeholder '{placeholder}' but no models \
+             were discovered. Make sure the server is running and has at least one model loaded, \
+             or set an explicit model name in your agent config."
+        );
+    }
+}
+
 impl OpenFangKernel {
     /// Boot the kernel with configuration from the given path.
     pub fn boot(config_path: Option<&Path>) -> KernelResult<Self> {
@@ -2110,16 +2163,20 @@ impl OpenFangKernel {
             by_messages || by_tokens || by_quota
         };
 
-        let driver = self.resolve_driver(&entry.manifest)?;
+        let mut manifest = entry.manifest.clone();
+        if let Ok(catalog) = self.model_catalog.read() {
+            resolve_placeholder_model(&mut manifest, &catalog);
+        }
+
+        let driver = self.resolve_driver(&manifest)?;
 
         // Look up model's actual context window from the catalog
         let ctx_window = self.model_catalog.read().ok().and_then(|cat| {
-            cat.find_model(&entry.manifest.model.model)
+            cat.find_model(&manifest.model.model)
                 .map(|m| m.context_window as usize)
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
-        let mut manifest = entry.manifest.clone();
 
         // Lazy backfill: create state_dir and workspace for existing agents
         // spawned before this field existed. Private state always lives under
@@ -2919,6 +2976,10 @@ impl OpenFangKernel {
             }
         }
 
+        if let Ok(catalog) = self.model_catalog.read() {
+            resolve_placeholder_model(&mut manifest, &catalog);
+        }
+
         let driver = self.resolve_driver(&manifest)?;
 
         // Look up model's actual context window from the catalog
@@ -3585,8 +3646,12 @@ impl OpenFangKernel {
             ));
         }
 
-        let driver = self.resolve_driver(&entry.manifest)?;
-        let model = entry.manifest.model.model.clone();
+        let mut manifest = entry.manifest.clone();
+        if let Ok(catalog) = self.model_catalog.read() {
+            resolve_placeholder_model(&mut manifest, &catalog);
+        }
+        let driver = self.resolve_driver(&manifest)?;
+        let model = manifest.model.model.clone();
 
         let result = compact_session(driver, &model, &session, &config)
             .await
@@ -9511,5 +9576,64 @@ system_prompt = "You are a test agent."
         let contents = std::fs::read_to_string(user_workspace.path().join("pre-existing.txt"))
             .expect("read pre-existing");
         assert_eq!(contents, "hello", "must not overwrite user files");
+    }
+
+    fn placeholder_manifest(provider: &str, model: &str) -> AgentManifest {
+        AgentManifest {
+            name: "placeholder-test".to_string(),
+            model: ModelConfig {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn placeholder_resolves_lmstudio_model() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("lmstudio", &["google/gemma-4-26b-a4b".to_string()]);
+        let mut manifest = placeholder_manifest("lmstudio", "lmstudio-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "google/gemma-4-26b-a4b");
+    }
+
+    #[test]
+    fn placeholder_resolves_vllm_model() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("vllm", &["Qwen/Qwen3-8B".to_string()]);
+        let mut manifest = placeholder_manifest("vllm", "vllm-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "Qwen/Qwen3-8B");
+    }
+
+    #[test]
+    fn placeholder_leaves_explicit_model_unchanged() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("lmstudio", &["actual-model".to_string()]);
+        let mut manifest = placeholder_manifest("lmstudio", "qwen/qwen3.8-27b");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "qwen/qwen3.8-27b");
+    }
+
+    #[test]
+    fn placeholder_without_discovered_model_stays_unchanged() {
+        let catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        let mut manifest = placeholder_manifest("lmstudio", "lmstudio-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "lmstudio-local");
+    }
+
+    #[test]
+    fn placeholder_ignores_other_providers_models() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("ollama", &["llama3.2".to_string()]);
+        let mut manifest = placeholder_manifest("lmstudio", "lmstudio-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(
+            manifest.model.model, "lmstudio-local",
+            "a model discovered for another provider must not be used"
+        );
     }
 }
