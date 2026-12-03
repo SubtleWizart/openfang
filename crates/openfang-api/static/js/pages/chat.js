@@ -924,18 +924,26 @@ function chatPage() {
           if (lastMsg3 && lastMsg3.tools) {
             for (var ri = lastMsg3.tools.length - 1; ri >= 0; ri--) {
               if (lastMsg3.tools[ri].name === data.tool && lastMsg3.tools[ri].running) {
-                lastMsg3.tools[ri].running = false;
-                lastMsg3.tools[ri].result = data.result || '';
-                lastMsg3.tools[ri].is_error = !!data.is_error;
+                // Replace the nested tool object instead of mutating it.
+                // Alpine does not reliably re-render x-if/x-for when a new
+                // property (such as _audioUrl) is added to an existing tool
+                // object, which made TTS players appear only after a reload.
+                var updatedTool = Object.assign({}, lastMsg3.tools[ri], {
+                  running: false,
+                  result: data.result || '',
+                  is_error: !!data.is_error
+                });
+
                 // Extract image URLs from image_generate or browser_screenshot results
                 if ((data.tool === 'image_generate' || data.tool === 'browser_screenshot') && !data.is_error) {
                   try {
                     var parsed = JSON.parse(data.result);
                     if (parsed.image_urls && parsed.image_urls.length) {
-                      lastMsg3.tools[ri]._imageUrls = parsed.image_urls;
+                      updatedTool._imageUrls = parsed.image_urls;
                     }
                   } catch(e) { /* not JSON */ }
                 }
+
                 // Extract audio file path from text_to_speech results
                 if (data.tool === 'text_to_speech' && !data.is_error) {
                   try {
@@ -955,22 +963,29 @@ function chatPage() {
                         try { playingAudio[ai].pause(); } catch(e) { /* ignore */ }
                       }
 
-                      lastMsg3.tools[ri]._audioFile = ttsResult.saved_to;
-                      lastMsg3.tools[ri]._audioDuration = ttsResult.duration_estimate_ms;
+                      updatedTool._audioFile = ttsResult.saved_to;
+                      updatedTool._audioDuration = ttsResult.duration_estimate_ms;
                       var audioName = String(ttsResult.saved_to).split(/[\\/]/).pop();
                       if (audioName && this.currentAgent) {
-                        lastMsg3.tools[ri]._audioUrl = '/api/agents/' +
+                        updatedTool._audioUrl = '/api/agents/' +
                           encodeURIComponent(this.currentAgent.id) +
                           '/output/' + encodeURIComponent(audioName);
-                        lastMsg3.tools[ri]._audioAutoplay = true;
+                        updatedTool._audioAutoplay = true;
                       }
                     }
                   } catch(e) { /* not JSON */ }
                 }
+
+                // Change the key so x-for rebuilds the card and its x-if
+                // blocks see the newly added URLs immediately.
+                updatedTool.id = (updatedTool.id || updatedTool.name) + '-done';
+                var newTools = lastMsg3.tools.slice();
+                newTools.splice(ri, 1, updatedTool);
+                var newMsg = Object.assign({}, lastMsg3, { tools: newTools });
+                this.messages.splice(trIdx, 1, newMsg);
                 break;
               }
             }
-            this.messages.splice(trIdx, 1, lastMsg3);
           }
           this.scrollToBottom();
           break;
