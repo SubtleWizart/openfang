@@ -1675,7 +1675,7 @@
         <div class="page-header">
           <h2>Scheduler</h2>
           <div class="flex gap-2">
-            <button class="btn btn-primary btn-sm" x-show="tab === 'jobs'" @click="showCreateForm = true">+ New Job</button>
+            <button class="btn btn-primary btn-sm" x-show="tab === 'jobs'" @click="startNewJob()">+ New Job</button>
           </div>
         </div>
         <div class="tabs" role="tablist">
@@ -1802,7 +1802,7 @@
               <div class="empty-state" x-show="!jobs.length">
                 <h4>No scheduled jobs</h4>
                 <p class="hint">Create a cron job to run agents on a recurring schedule. Jobs are stored persistently and survive restarts.</p>
-                <button class="btn btn-primary mt-4" @click="showCreateForm = true">+ Create Scheduled Job</button>
+                <button class="btn btn-primary mt-4" @click="startNewJob()">+ Create Scheduled Job</button>
               </div>
             </div>
 

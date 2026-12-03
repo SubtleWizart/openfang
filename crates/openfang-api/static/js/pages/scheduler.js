@@ -1,6 +1,20 @@
 // OpenFang Scheduler Page — Cron job management + event triggers unified view
 'use strict';
 
+function blankSchedulerJob() {
+  return {
+    name: '',
+    cron: '',
+    agent_id: '',
+    message: '',
+    enabled: true,
+    delivery_targets: [],
+    scheduleKind: 'cron',
+    scheduleRaw: null,
+    actionKind: 'agent_turn'
+  };
+}
+
 function schedulerPage() {
   return {
     tab: 'jobs',
@@ -22,17 +36,7 @@ function schedulerPage() {
     // -- Create/Edit Job form --
     showCreateForm: false,
     editingJobId: '',
-    newJob: {
-      name: '',
-      cron: '',
-      agent_id: '',
-      message: '',
-      enabled: true,
-      delivery_targets: [],
-      scheduleKind: 'cron',
-      scheduleRaw: null,
-      actionKind: 'agent_turn'
-    },
+    newJob: blankSchedulerJob(),
     creating: false,
 
     // -- Run Now state --
@@ -240,12 +244,20 @@ function schedulerPage() {
           OpenFangToast.success('Schedule "' + jobName + '" created');
         }
         this.showCreateForm = false;
-        this.newJob = { name: '', cron: '', agent_id: '', message: '', enabled: true, delivery_targets: [], scheduleKind: 'cron', scheduleRaw: null, actionKind: 'agent_turn' };
+        this.newJob = blankSchedulerJob();
         await this.loadJobs();
       } catch(e) {
         OpenFangToast.error('Failed to save schedule: ' + (e.message || e));
       }
       this.creating = false;
+    },
+
+    startNewJob() {
+      this.editingJobId = '';
+      this.newJob = blankSchedulerJob();
+      this.showTargetPicker = false;
+      this.draftTarget = null;
+      this.showCreateForm = true;
     },
 
     startEditJob(job) {
@@ -271,6 +283,7 @@ function schedulerPage() {
     closeJobForm() {
       this.showCreateForm = false;
       this.editingJobId = '';
+      this.newJob = blankSchedulerJob();
       this.showTargetPicker = false;
       this.draftTarget = null;
     },
