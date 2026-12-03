@@ -1596,6 +1596,40 @@ default_timeout_secs = 300
 |-------|---------|-------------|
 | `default_timeout_secs` | `180` | Seconds of inactivity before marking an agent as unresponsive. Per-agent `heartbeat_interval_secs` in autonomous config overrides this. |
 
+### Local TTS/STT (OpenAI-compatible)
+
+TTS and speech-to-text can use a local OpenAI-compatible server. Lemonade is
+the tested example:
+
+```toml
+[tts]
+enabled = true
+provider = "openai"
+
+[tts.openai]
+model = "kokoro-v1"
+voice = "coral"
+format = "mp3"
+
+[media]
+audio_provider = "openai"
+audio_base_url = "http://127.0.0.1:13305/api"
+tts_openai_base_url = "http://127.0.0.1:13305/api"
+audio_model = "Whisper-Large-v3-Turbo"
+```
+
+- `audio_base_url` and `tts_openai_base_url` are the server root **before**
+  `/v1/audio/...`, so Lemonade needs the `/api` suffix.
+- `[media] audio_model` overrides the provider default (`whisper-1` for
+  OpenAI) and is required for Lemonade's `Whisper-*` model names.
+- No `OPENAI_API_KEY` is required when a custom base URL is set. If the key is
+  present it is sent as a bearer token; local servers normally ignore it.
+- The cloud OpenAI endpoint still requires `OPENAI_API_KEY`.
+
+Lemonade exposes TTS as `kokoro-v1` (voice `coral` in the example) and
+transcription as a downloaded `Whisper-*` model. Start the Lemonade server on
+`127.0.0.1:13305`; no API key is needed by default.
+
 ### Autonomous Guardrails (per-agent manifest)
 
 Configured in agent manifests via `AutonomousConfig`:

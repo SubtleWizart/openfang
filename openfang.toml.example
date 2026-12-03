@@ -23,6 +23,23 @@ decay_rate = 0.05                         # Memory confidence decay rate
 listen_addr = "127.0.0.1:4200"           # OFP listen address
 # shared_secret = ""                      # Required for P2P authentication
 
+# Local TTS/STT via an OpenAI-compatible server (Lemonade example).
+# No API key is needed for a local custom base URL; a key is sent only when set.
+# [tts]
+# enabled = true
+# provider = "openai"
+#
+# [tts.openai]
+# model = "kokoro-v1"                     # Lemonade TTS model
+# voice = "coral"
+# format = "mp3"
+#
+# [media]
+# audio_provider = "openai"
+# audio_base_url = "http://127.0.0.1:13305/api"
+# tts_openai_base_url = "http://127.0.0.1:13305/api"
+# audio_model = "Whisper-Large-v3-Turbo"  # override provider default
+
 # Session compaction (LLM-based context management)
 # [compaction]
 # threshold = 80                          # Compact when messages exceed this count
