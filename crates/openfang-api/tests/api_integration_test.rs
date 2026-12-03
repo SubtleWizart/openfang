@@ -989,6 +989,24 @@ async fn start_test_server_with_auth(api_key: &str) -> TestServer {
             "/api/workflows/{id}/runs",
             axum::routing::get(routes::list_workflow_runs),
         )
+        .route(
+            "/api/cron/jobs",
+            axum::routing::get(routes::list_cron_jobs).post(routes::create_cron_job),
+        )
+        .route(
+            "/api/cron/jobs/{id}",
+            axum::routing::delete(routes::delete_cron_job).put(routes::update_cron_job),
+        )
+        .route(
+            "/api/schedules",
+            axum::routing::get(routes::list_schedules).post(routes::create_schedule),
+        )
+        .route(
+            "/api/schedules/{id}",
+            axum::routing::delete(routes::delete_schedule).put(routes::update_schedule),
+        )
+        .route("/api/auth/login", axum::routing::post(routes::auth_login))
+        .route("/api/auth/check", axum::routing::get(routes::auth_check))
         .route("/api/shutdown", axum::routing::post(routes::shutdown))
         .layer(axum::middleware::from_fn_with_state(
             auth_state,
@@ -1094,6 +1112,84 @@ async fn test_auth_disabled_when_no_key() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_cron_update_rejects_bypass_without_credential() {
+    // Empty key + auth layer: loopback passes the middleware (Bypass) but
+    // the handler must still reject cross-agent cron mutations.
+    let server = start_test_server_with_auth("").await;
+    let client = reqwest::Client::new();
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let resp = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .json(&serde_json::json!({"name": "hijack"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Operator authentication"),
+        "got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_cron_update_accepts_credential() {
+    let server = start_test_server_with_auth("secret-key-123").await;
+    let client = reqwest::Client::new();
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let denied = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .json(&serde_json::json!({"name": "hijack"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+
+    let resp = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .header("authorization", "Bearer secret-key-123")
+        .json(&serde_json::json!({"name": "renamed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "credential should get past auth");
+}
+
+#[tokio::test]
+async fn test_cron_create_rejects_bypass_without_credential() {
+    let server = start_test_server_with_auth("").await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/api/cron/jobs", server.base_url))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn test_legacy_schedule_update_rejects_bypass_without_credential() {
+    let server = start_test_server_with_auth("").await;
+    let client = reqwest::Client::new();
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let resp = client
+        .put(format!("{}/api/schedules/{}", server.base_url, job_id))
+        .json(&serde_json::json!({"name": "hijack"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
 }
 
 // ---------------------------------------------------------------------------

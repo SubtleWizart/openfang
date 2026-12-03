@@ -1,7 +1,7 @@
 //! Route handlers for the OpenFang API.
 
 use crate::types::*;
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Extension, Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -43,6 +43,30 @@ pub struct AppState {
     /// Thread-safe mutable budget config. Updated via PUT /api/budget.
     /// Initialized from `kernel.config.budget` at startup.
     pub budget_config: Arc<tokio::sync::RwLock<openfang_types::config::BudgetConfig>>,
+}
+
+/// Enforce operator-level access for cross-agent mutations.
+///
+/// A missing extension is allowed for test harnesses that build routers
+/// without the auth layer; production always inserts it.
+fn require_operator_opt(
+    auth: &Option<Extension<crate::middleware::AuthVia>>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    match auth {
+        None => Ok(()),
+        Some(Extension(auth_via)) => {
+            if *auth_via == crate::middleware::AuthVia::Credential {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "Operator authentication required: present an API key (Authorization: Bearer) or log in to the dashboard. Loopback without a credential is not sufficient."
+                    })),
+                ))
+            }
+        }
+    }
 }
 
 /// POST /api/agents — Spawn a new agent.
@@ -9184,8 +9208,12 @@ pub async fn list_schedules(State(state): State<Arc<AppState>>) -> impl IntoResp
 /// POST /api/schedules — Create a new scheduled job in the cron scheduler.
 pub async fn create_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let name_raw = match req["name"].as_str() {
         Some(n) if !n.is_empty() => n.to_string(),
         _ => {
@@ -9354,14 +9382,18 @@ pub async fn create_schedule(
 
 /// PUT /api/schedules/:id — Update a scheduled job.
 ///
-/// Supports toggling `enabled`. Other fields are not mutable without a
-/// delete+recreate (the underlying cron scheduler does not expose in-place
-/// edits); those are accepted but ignored with a note in the response.
+/// Delegates to the kernel's single update path, which supports name,
+/// schedule, message, enabled, and delivery_targets. Requires an operator
+/// credential (API key or dashboard session).
 pub async fn update_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -9419,8 +9451,12 @@ pub async fn update_schedule(
 /// DELETE /api/schedules/:id — Remove a scheduled job from the cron scheduler.
 pub async fn delete_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -9449,8 +9485,12 @@ pub async fn delete_schedule(
 /// POST /api/schedules/:id/run — Manually run a scheduled job now.
 pub async fn run_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -11309,8 +11349,12 @@ pub async fn list_cron_jobs(
 /// POST /api/cron/jobs — Create a new cron job.
 pub async fn create_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let agent_id = body["agent_id"].as_str().unwrap_or("");
     match state.kernel.cron_create(agent_id, body.clone()).await {
         Ok(result) => (
@@ -11327,9 +11371,13 @@ pub async fn create_cron_job(
 /// PUT /api/cron/jobs/{id} — Update an existing cron job.
 pub async fn update_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     // 404 for unknown jobs (rather than a generic 400 from the update path).
     let cj_id = match uuid::Uuid::parse_str(&id) {
         Ok(u) => openfang_types::scheduler::CronJobId(u),
@@ -11362,8 +11410,12 @@ pub async fn update_cron_job(
 /// DELETE /api/cron/jobs/{id} — Delete a cron job.
 pub async fn delete_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     match uuid::Uuid::parse_str(&id) {
         Ok(uuid) => {
             let job_id = openfang_types::scheduler::CronJobId(uuid);
@@ -11391,9 +11443,13 @@ pub async fn delete_cron_job(
 /// PUT /api/cron/jobs/{id}/enable — Enable or disable a cron job.
 pub async fn toggle_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let enabled = body["enabled"].as_bool().unwrap_or(true);
     match uuid::Uuid::parse_str(&id) {
         Ok(uuid) => {
@@ -11456,8 +11512,12 @@ pub async fn cron_job_status(
 /// `GET /api/cron/jobs/{id}/status`.
 pub async fn run_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -12971,6 +13031,28 @@ mod uninstall_agent_tests {
         assert!(
             home.join("escape").is_dir(),
             "sibling dir outside agents/ must NOT be deleted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod authz_tests {
+    use super::*;
+
+    #[test]
+    fn operator_auth_requires_a_credential() {
+        assert!(
+            require_operator_opt(&None).is_ok(),
+            "test harnesses are exempt"
+        );
+        assert!(
+            require_operator_opt(&Some(Extension(crate::middleware::AuthVia::Credential))).is_ok()
+        );
+        assert!(
+            require_operator_opt(&Some(Extension(crate::middleware::AuthVia::Bypass))).is_err()
+        );
+        assert!(
+            require_operator_opt(&Some(Extension(crate::middleware::AuthVia::Public))).is_err()
         );
     }
 }

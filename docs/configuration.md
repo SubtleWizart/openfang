@@ -399,6 +399,12 @@ session_ttl_hours = 168
 | `password_hash` | string | `""` (empty) | Argon2id password hash in PHC string format. Generate with `openfang auth hash-password`. |
 | `session_ttl_hours` | u64 | `168` (7 days) | Session token lifetime in hours. |
 
+> **Cron mutations require an operator credential.** Creating, editing,
+> deleting, enabling, or manually running a cron job requires a valid API key
+> or a logged-in dashboard session. If `api_key` is empty and `[auth]` is
+> disabled, loopback callers can still read cron data but cannot mutate it.
+> Enable dashboard login or set an API key to manage schedules.
+
 **Generating a password hash:**
 
 ```bash

@@ -54,6 +54,25 @@ pub struct AuthState {
     pub allow_no_auth: bool,
 }
 
+/// How a request passed the [`auth`] middleware, inserted as a request
+/// extension so handlers can enforce stricter policies.
+///
+/// `Credential` means the caller presented a valid API key/token or dashboard
+/// session (an operator). Anything else (loopback bypass with no key,
+/// `ALLOW_NO_AUTH`, public endpoints) is *not* proof of an operator — a
+/// local agent or process can reach loopback just as easily as the
+/// operator's browser.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuthVia {
+    /// Valid Bearer / X-API-Key / ?token= / dashboard session.
+    Credential,
+    /// Allowed without a credential (loopback bypass, allow_no_auth).
+    /// Must NOT be treated as operator identity.
+    Bypass,
+    /// Public endpoint (GET-only allowlist).
+    Public,
+}
+
 /// Bearer token authentication middleware.
 ///
 /// When `api_key` is non-empty (after trimming), requests to non-public
@@ -70,7 +89,7 @@ pub struct AuthState {
 /// When dashboard auth is enabled, session cookies are also accepted.
 pub async fn auth(
     axum::extract::State(auth_state): axum::extract::State<AuthState>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response<Body> {
     // SECURITY: Capture method early for method-aware public endpoint checks.
@@ -86,6 +105,7 @@ pub async fn auth(
     // when the request is from loopback.
     let path = request.uri().path();
     if path == "/api/shutdown" && is_loopback {
+        request.extensions_mut().insert(AuthVia::Bypass);
         return next.run(request).await;
     }
 
@@ -140,6 +160,7 @@ pub async fn auth(
         || (path == "/api/auth/check" && is_get);
 
     if is_public {
+        request.extensions_mut().insert(AuthVia::Public);
         return next.run(request).await;
     }
 
@@ -154,6 +175,7 @@ pub async fn auth(
     let api_key_trimmed = auth_state.api_key.trim().to_string();
     if api_key_trimmed.is_empty() && !auth_state.auth_enabled {
         if is_loopback || auth_state.allow_no_auth {
+            request.extensions_mut().insert(AuthVia::Bypass);
             return next.run(request).await;
         }
         return Response::builder()
@@ -211,6 +233,7 @@ pub async fn auth(
 
     // Accept if either auth method matches
     if header_auth == Some(true) || query_auth == Some(true) {
+        request.extensions_mut().insert(AuthVia::Credential);
         return next.run(request).await;
     }
 
@@ -220,6 +243,7 @@ pub async fn auth(
             if crate::session_auth::verify_session_token(&token, &auth_state.session_secret)
                 .is_some()
             {
+                request.extensions_mut().insert(AuthVia::Credential);
                 return next.run(request).await;
             }
         }

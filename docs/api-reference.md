@@ -1775,6 +1775,12 @@ Switch an agent's LLM model at runtime.
 
 Manage recurring and one-shot scheduled jobs. Jobs can trigger agent turns, system events, or workflow runs on a schedule.
 
+Cron **mutations** (create, update, delete, enable/disable, and manual run)
+require operator authentication: a valid API key or a logged-in dashboard
+session. Read-only `GET` endpoints remain public. A loopback request without
+a credential is not sufficient. This applies to both `/api/cron/jobs*` and the
+legacy `/api/schedules*` mutations.
+
 ### GET /api/cron/jobs
 
 List all cron jobs. Optionally filter by agent with `?agent_id=<uuid>`.
