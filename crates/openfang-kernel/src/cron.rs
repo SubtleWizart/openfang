@@ -434,6 +434,40 @@ pub fn compute_next_run(schedule: &CronSchedule) -> chrono::DateTime<Utc> {
     compute_next_run_after(schedule, Utc::now())
 }
 
+/// Convert a UNIX cron day-of-week field (0 or 7 = Sun, 1 = Mon, ..., 6 = Sat)
+/// into the `cron` crate's 1-based numbering (1 = Sun, 2 = Mon, ..., 7 = Sat).
+fn normalize_unix_dow(dow: &str) -> String {
+    let mut out = String::with_capacity(dow.len());
+    let mut num_buf = String::new();
+
+    let flush_num = |buf: &mut String, dest: &mut String| {
+        if !buf.is_empty() {
+            if let Ok(n) = buf.parse::<u8>() {
+                let mapped = match n {
+                    0 | 7 => 1,
+                    1..=6 => n + 1,
+                    other => other,
+                };
+                dest.push_str(&mapped.to_string());
+            } else {
+                dest.push_str(buf);
+            }
+            buf.clear();
+        }
+    };
+
+    for ch in dow.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+        } else {
+            flush_num(&mut num_buf, &mut out);
+            out.push(ch);
+        }
+    }
+    flush_num(&mut num_buf, &mut out);
+    out
+}
+
 /// Compute the next fire time for a schedule, strictly after `after`.
 ///
 /// Uses `after + 1 second` as the base time so the `cron` crate's
@@ -454,10 +488,16 @@ pub fn compute_next_run_after(
             // 6-field:          sec min hour dom month dow
             // cron crate:       sec min hour dom month dow year
             let trimmed = expr.trim();
-            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            let mut fields: Vec<String> = trimmed.split_whitespace().map(String::from).collect();
             let seven_field = match fields.len() {
-                5 => format!("0 {trimmed} *"),
-                6 => format!("{trimmed} *"),
+                5 => {
+                    fields[4] = normalize_unix_dow(&fields[4]);
+                    format!("0 {} *", fields.join(" "))
+                }
+                6 => {
+                    fields[5] = normalize_unix_dow(&fields[5]);
+                    format!("{} *", fields.join(" "))
+                }
                 _ => expr.clone(),
             };
 
@@ -469,26 +509,46 @@ pub fn compute_next_run_after(
                     // If a timezone is specified, compute the next fire time in
                     // that timezone so DST and local offsets are respected, then
                     // convert back to UTC for storage.
-                    let next_utc = match tz.as_deref() {
-                        Some(tz_str) if !tz_str.is_empty() && tz_str != "UTC" => {
-                            match tz_str.parse::<chrono_tz::Tz>() {
-                                Ok(timezone) => {
-                                    let base_local = base.with_timezone(&timezone);
-                                    sched
-                                        .after(&base_local)
-                                        .next()
-                                        .map(|dt| dt.with_timezone(&Utc))
-                                }
-                                Err(_) => {
-                                    warn!(
-                                        "Invalid timezone '{}' in cron job, falling back to UTC",
-                                        tz_str
-                                    );
-                                    sched.after(&base).next()
-                                }
-                            }
+                    let effective_tz: Option<String> = match tz.as_deref().map(str::trim) {
+                        Some(s) if !s.is_empty() => Some(s.to_string()),
+                        _ => std::env::var("OPENFANG_DEFAULT_TZ")
+                            .or_else(|_| std::env::var("TZ"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    };
+
+                    let next_utc = match effective_tz.as_deref() {
+                        Some(tz_str) if tz_str.eq_ignore_ascii_case("UTC") => {
+                            sched.after(&base).next()
                         }
-                        _ => sched.after(&base).next(),
+                        Some(tz_str) => match tz_str.parse::<chrono_tz::Tz>() {
+                            Ok(timezone) => {
+                                let base_local = base.with_timezone(&timezone);
+                                sched
+                                    .after(&base_local)
+                                    .next()
+                                    .map(|dt| dt.with_timezone(&Utc))
+                            }
+                            Err(_) => {
+                                warn!(
+                                    "Invalid timezone '{}' in cron job, falling back to local time",
+                                    tz_str
+                                );
+                                let base_local = base.with_timezone(&chrono::Local);
+                                sched
+                                    .after(&base_local)
+                                    .next()
+                                    .map(|dt| dt.with_timezone(&Utc))
+                            }
+                        },
+                        None => {
+                            let base_local = base.with_timezone(&chrono::Local);
+                            sched
+                                .after(&base_local)
+                                .next()
+                                .map(|dt| dt.with_timezone(&Utc))
+                        }
                     };
                     next_utc.unwrap_or_else(|| after + Duration::hours(1))
                 }
@@ -862,7 +922,10 @@ mod tests {
         assert!(next > now);
         assert!(next <= now + Duration::hours(24));
         assert_eq!(next.format("%M").to_string(), "00");
-        assert_eq!(next.format("%H").to_string(), "09");
+        assert_eq!(
+            next.with_timezone(&chrono::Local).format("%H").to_string(),
+            "09"
+        );
     }
 
     #[test]
@@ -877,7 +940,12 @@ mod tests {
         // Should be within the next 7 days and at 14:30
         assert!(next > now);
         assert!(next <= now + Duration::days(7));
-        assert_eq!(next.format("%H:%M").to_string(), "14:30");
+        assert_eq!(
+            next.with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string(),
+            "14:30"
+        );
     }
 
     #[test]
@@ -975,24 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cron_tz_none_defaults_to_utc() {
-        // tz: None should behave identically to tz: Some("UTC").
-        let schedule_none = CronSchedule::Cron {
-            expr: "30 12 * * *".into(),
-            tz: None,
-        };
-        let schedule_utc = CronSchedule::Cron {
-            expr: "30 12 * * *".into(),
-            tz: Some("UTC".into()),
-        };
-        let now = Utc::now();
-        let next_none = compute_next_run_after(&schedule_none, now);
-        let next_utc = compute_next_run_after(&schedule_utc, now);
-        assert_eq!(next_none, next_utc);
-    }
-
-    #[test]
-    fn test_cron_tz_empty_string_defaults_to_utc() {
+    fn test_cron_tz_empty_string_uses_default_timezone() {
         let schedule_empty = CronSchedule::Cron {
             expr: "30 12 * * *".into(),
             tz: Some(String::new()),
@@ -1009,21 +1060,41 @@ mod tests {
     }
 
     #[test]
-    fn test_cron_tz_invalid_falls_back_to_utc() {
-        // An invalid timezone string should fall back to UTC, not panic.
+    fn test_cron_tz_invalid_falls_back_to_local() {
+        // An invalid timezone string should fall back to local time, not panic.
         let schedule_bad = CronSchedule::Cron {
             expr: "0 9 * * *".into(),
             tz: Some("Not/A_Timezone".into()),
         };
-        let schedule_utc = CronSchedule::Cron {
+        let schedule_none = CronSchedule::Cron {
             expr: "0 9 * * *".into(),
             tz: None,
         };
         let now = Utc::now();
         let next_bad = compute_next_run_after(&schedule_bad, now);
-        let next_utc = compute_next_run_after(&schedule_utc, now);
-        // Invalid tz falls back to UTC computation — same result.
-        assert_eq!(next_bad, next_utc);
+        let next_none = compute_next_run_after(&schedule_none, now);
+        // Invalid tz falls back to local computation — same result.
+        assert_eq!(next_bad, next_none);
+    }
+
+    #[test]
+    fn test_cron_tz_none_defaults_to_local() {
+        use chrono::Timelike;
+
+        std::env::remove_var("OPENFANG_DEFAULT_TZ");
+        std::env::remove_var("TZ");
+
+        let schedule_none = CronSchedule::Cron {
+            expr: "30 12 * * *".into(),
+            tz: None,
+        };
+        let now = Utc::now();
+        let next_none = compute_next_run_after(&schedule_none, now);
+        let next_local = next_none.with_timezone(&chrono::Local);
+
+        assert!(next_none > now);
+        assert_eq!(next_local.hour(), 12);
+        assert_eq!(next_local.minute(), 30);
     }
 
     #[test]
