@@ -1687,6 +1687,55 @@ async fn test_cron_job_update_route() {
     assert_eq!(job["agent_id"], agent_id, "ownership must be preserved");
 }
 
+/// Creating a job with `enabled: false` must persist it disabled. The
+/// kernel previously ignored the flag and always inserted the job enabled.
+#[tokio::test]
+async fn test_cron_create_honors_disabled_flag() {
+    let server = start_test_server().await;
+    let client = reqwest::Client::new();
+    let agent_id = spawn_test_agent(&server).await;
+
+    let resp = client
+        .post(format!("{}/api/cron/jobs", server.base_url))
+        .json(&serde_json::json!({
+            "agent_id": agent_id,
+            "name": "created-disabled",
+            "schedule": { "kind": "cron", "expr": "0 0 1 1 *" },
+            "action": { "kind": "agent_turn", "message": "paused" },
+            "delivery": { "kind": "none" },
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = client
+        .get(format!(
+            "{}/api/cron/jobs?agent_id={}",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let job = body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["name"] == "created-disabled")
+        .expect("created job must be listed");
+    assert_eq!(job["enabled"], false, "enabled: false must be honored");
+    let job_id = job["id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .delete(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
 // ---------------------------------------------------------------------------
 // Clone agent endpoint tests (issue #868)
 // ---------------------------------------------------------------------------

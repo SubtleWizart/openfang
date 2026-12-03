@@ -7406,6 +7406,7 @@ impl KernelHandle for OpenFangKernel {
             Vec::new()
         };
         let one_shot = job_json["one_shot"].as_bool().unwrap_or(false);
+        let enabled = job_json["enabled"].as_bool().unwrap_or(true);
 
         let aid = openfang_types::agent::AgentId(
             uuid::Uuid::parse_str(agent_id).map_err(|e| format!("Invalid agent ID: {e}"))?,
@@ -7419,7 +7420,7 @@ impl KernelHandle for OpenFangKernel {
             action,
             delivery,
             delivery_targets,
-            enabled: true,
+            enabled,
             created_at: chrono::Utc::now(),
             next_run: None,
             last_run: None,
