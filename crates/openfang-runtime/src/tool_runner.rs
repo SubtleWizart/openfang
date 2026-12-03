@@ -353,6 +353,7 @@ pub async fn execute_tool(
         "cron_create" => tool_cron_create(input, kernel, caller_agent_id).await,
         "cron_list" => tool_cron_list(kernel, caller_agent_id).await,
         "cron_cancel" => tool_cron_cancel(input, kernel).await,
+        "cron_update" => tool_cron_update(input, kernel, caller_agent_id).await,
 
         // Channel send tool (proactive outbound messaging)
         "channel_send" => tool_channel_send(input, kernel, workspace_root).await,
@@ -1100,6 +1101,31 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "The UUID of the cron job to cancel" }
+                },
+                "required": ["job_id"]
+            }),
+        },
+        ToolDefinition {
+            name: "cron_update".to_string(),
+            description: "Update an existing scheduled/cron job. Provide the job_id plus any subset of fields to change: name, schedule (cron expression or {\"kind\":\"cron\",\"expr\":\"0 */6 * * *\"}), message (the prompt sent to the agent), enabled (true/false), or delivery_targets. Unchanged fields are preserved; the owning agent cannot be changed.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "The UUID of the cron job to update" },
+                    "name": { "type": "string", "description": "New job name (max 128 chars, alphanumeric + spaces/hyphens/underscores)" },
+                    "schedule": {
+                        "oneOf": [
+                            { "type": "string", "description": "Cron expression, e.g. '0 9 * * 1-5'" },
+                            { "type": "object", "description": "Schedule object: {\"kind\":\"cron\",\"expr\":\"0 */6 * * *\"} or {\"kind\":\"every\",\"every_secs\":300}" }
+                        ],
+                        "description": "New schedule (cron expression string or schedule object)"
+                    },
+                    "message": { "type": "string", "description": "New message sent to the agent when the job fires" },
+                    "enabled": { "type": "boolean", "description": "Enable or disable the job" },
+                    "delivery_targets": {
+                        "type": "array",
+                        "description": "Replace the fan-out delivery targets. Each: {\"type\":\"channel\",\"channel_type\":\"telegram\",\"recipient\":\"...\"} or {\"type\":\"webhook\",\"url\":\"...\"} or {\"type\":\"local_file\",\"path\":\"...\",\"append\":true}"
+                    }
                 },
                 "required": ["job_id"]
             }),
@@ -2456,6 +2482,47 @@ async fn tool_cron_cancel(
     Ok(format!("Cron job '{job_id}' cancelled."))
 }
 
+async fn tool_cron_update(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+    caller_agent_id: Option<&str>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    let agent_id = caller_agent_id.ok_or("Agent ID required for cron_update")?;
+    let job_id = input["job_id"]
+        .as_str()
+        .ok_or("Missing 'job_id' parameter")?;
+
+    // Ownership check: the caller may only edit its own jobs.
+    let owned = kh.cron_list(agent_id).await?;
+    if !owned.iter().any(|j| j["id"].as_str() == Some(job_id)) {
+        return Err(format!("Cron job '{job_id}' not found for this agent"));
+    }
+
+    // Build the patch from whatever subset of fields was provided.
+    // Explicit nulls are skipped (they would otherwise be dead keys that
+    // only produce a confusing "No fields to update" error downstream).
+    let mut patch = serde_json::json!({});
+    for key in ["name", "schedule", "message", "enabled", "delivery_targets"] {
+        if let Some(v) = input.get(key) {
+            if !v.is_null() {
+                patch[key] = v.clone();
+            }
+        }
+    }
+    if patch.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        return Err(
+            "No fields to update. Provide at least one of: name, schedule, message, enabled, delivery_targets"
+                .to_string(),
+        );
+    }
+
+    let result = kh.cron_update(job_id, patch).await?;
+    let parsed: serde_json::Value = serde_json::from_str(&result).unwrap_or_default();
+    let status = parsed["status"].as_str().unwrap_or("updated");
+    Ok(format!("Cron job '{job_id}' {status}."))
+}
+
 // ---------------------------------------------------------------------------
 // Channel send tool (proactive outbound messaging via configured adapters)
 // ---------------------------------------------------------------------------
@@ -3792,10 +3859,11 @@ mod tests {
         assert!(names.contains(&"media_describe"));
         assert!(names.contains(&"media_transcribe"));
         assert!(names.contains(&"image_generate"));
-        // 3 cron tools
+        // 4 cron tools
         assert!(names.contains(&"cron_create"));
         assert!(names.contains(&"cron_list"));
         assert!(names.contains(&"cron_cancel"));
+        assert!(names.contains(&"cron_update"));
         // 1 channel send tool
         assert!(names.contains(&"channel_send"));
         // 4 hand tools
@@ -4785,6 +4853,7 @@ mod tests {
     struct FakeKernelHandle {
         created: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
         cancelled: std::sync::Mutex<Vec<String>>,
+        updated: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
         jobs: std::sync::Mutex<Vec<serde_json::Value>>,
     }
 
@@ -4793,6 +4862,7 @@ mod tests {
             Self {
                 created: std::sync::Mutex::new(Vec::new()),
                 cancelled: std::sync::Mutex::new(Vec::new()),
+                updated: std::sync::Mutex::new(Vec::new()),
                 jobs: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -4890,13 +4960,32 @@ mod tests {
             Ok(resp.to_string())
         }
 
-        async fn cron_list(&self, _agent_id: &str) -> Result<Vec<serde_json::Value>, String> {
-            Ok(self.jobs.lock().unwrap().clone())
+        async fn cron_list(&self, agent_id: &str) -> Result<Vec<serde_json::Value>, String> {
+            Ok(self
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|j| j["agent_id"].as_str() == Some(agent_id))
+                .cloned()
+                .collect())
         }
 
         async fn cron_cancel(&self, job_id: &str) -> Result<(), String> {
             self.cancelled.lock().unwrap().push(job_id.to_string());
             Ok(())
+        }
+
+        async fn cron_update(
+            &self,
+            job_id: &str,
+            patch: serde_json::Value,
+        ) -> Result<String, String> {
+            self.updated
+                .lock()
+                .unwrap()
+                .push((job_id.to_string(), patch));
+            Ok(serde_json::json!({ "status": "updated" }).to_string())
         }
     }
 
@@ -5010,5 +5099,88 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_lowercase().contains("kernel"));
+    }
+
+    #[tokio::test]
+    async fn test_cron_update_edits_owned_job() {
+        let job = serde_json::json!({
+            "id": "job-1",
+            "name": "demo",
+            "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "hello" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "agent_id": "aaa",
+        });
+        let fake = Arc::new(FakeKernelHandle::new().with_job(job));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+
+        let input = serde_json::json!({
+            "job_id": "job-1",
+            "name": "renamed",
+            "schedule": "0 8 * * *",
+            "message": "good morning",
+        });
+        let out = tool_cron_update(&input, Some(&handle), Some("aaa"))
+            .await
+            .expect("cron_update should succeed");
+        assert!(out.contains("job-1"));
+        assert!(out.contains("updated"));
+
+        let updated = fake.updated.lock().unwrap();
+        assert_eq!(updated.len(), 1, "cron_update must be called exactly once");
+        assert_eq!(updated[0].0, "job-1");
+        assert_eq!(updated[0].1["name"], "renamed");
+        assert_eq!(updated[0].1["message"], "good morning");
+        assert_eq!(updated[0].1["schedule"], "0 8 * * *");
+    }
+
+    #[tokio::test]
+    async fn test_cron_update_rejects_foreign_job() {
+        let job = serde_json::json!({
+            "id": "job-9",
+            "name": "other",
+            "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "hello" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "agent_id": "someone-else",
+        });
+        let fake = Arc::new(FakeKernelHandle::new().with_job(job));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+
+        let err = tool_cron_update(
+            &serde_json::json!({"job_id": "job-9", "name": "hijack"}),
+            Some(&handle),
+            Some("aaa"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("not found"), "got: {err}");
+        assert!(fake.updated.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_cron_update_rejects_empty_patch() {
+        let job = serde_json::json!({
+            "id": "job-1",
+            "name": "demo",
+            "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "hello" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "agent_id": "aaa",
+        });
+        let fake = Arc::new(FakeKernelHandle::new().with_job(job));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+
+        let err = tool_cron_update(
+            &serde_json::json!({"job_id": "job-1"}),
+            Some(&handle),
+            Some("aaa"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("No fields to update"));
     }
 }

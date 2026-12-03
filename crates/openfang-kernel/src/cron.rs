@@ -11,7 +11,7 @@ use chrono::{Duration, Utc};
 use dashmap::DashMap;
 use openfang_types::agent::AgentId;
 use openfang_types::error::{OpenFangError, OpenFangResult};
-use openfang_types::scheduler::{CronJob, CronJobId, CronSchedule};
+use openfang_types::scheduler::{CronAction, CronDeliveryTarget, CronJob, CronJobId, CronSchedule};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,6 +63,40 @@ impl JobMeta {
 }
 
 // ---------------------------------------------------------------------------
+// CronJobPatch — partial update for an existing job
+// ---------------------------------------------------------------------------
+
+/// A partial update for an existing cron job.
+///
+/// Only the fields that are `Some` are applied. Ownership (`agent_id`),
+/// `id`, `created_at`, and `one_shot` are always preserved by
+/// [`CronScheduler::update_job`].
+#[derive(Debug, Clone, Default)]
+pub struct CronJobPatch {
+    /// Replace the job name.
+    pub name: Option<String>,
+    /// Enable or disable the job.
+    pub enabled: Option<bool>,
+    /// Replace the schedule (recomputes `next_run`).
+    pub schedule: Option<CronSchedule>,
+    /// Replace the action (what runs when the job fires).
+    pub action: Option<CronAction>,
+    /// Replace the fan-out delivery targets.
+    pub delivery_targets: Option<Vec<CronDeliveryTarget>>,
+}
+
+impl CronJobPatch {
+    /// Returns `true` when no fields are set (nothing to update).
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.enabled.is_none()
+            && self.schedule.is_none()
+            && self.action.is_none()
+            && self.delivery_targets.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CronScheduler
 // ---------------------------------------------------------------------------
 
@@ -79,6 +113,11 @@ pub struct CronScheduler {
     persist_path: PathBuf,
     /// Global cap on total jobs across all agents (atomic for hot-reload).
     max_total_jobs: AtomicUsize,
+    /// Serializes read-modify-write updates (`update_job`) so concurrent
+    /// edits can't lose each other's field changes. A `DashMap` entry guard
+    /// can't be used here: holding a shard lock across the full-map count
+    /// scan would risk deadlock.
+    update_lock: std::sync::Mutex<()>,
 }
 
 impl CronScheduler {
@@ -92,6 +131,7 @@ impl CronScheduler {
             jobs: DashMap::new(),
             persist_path: home_dir.join("cron_jobs.json"),
             max_total_jobs: AtomicUsize::new(max_total_jobs),
+            update_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -196,6 +236,69 @@ impl CronScheduler {
             }
             None => Err(OpenFangError::Internal(format!("Cron job {id} not found"))),
         }
+    }
+
+    /// Apply a partial update to an existing job.
+    ///
+    /// Only the fields set in `patch` are changed; `agent_id`, `id`,
+    /// `created_at`, and `one_shot` are preserved. The result is revalidated
+    /// (excluding the job itself from the per-agent count) and `next_run` is
+    /// recomputed when the schedule changes or the job is (re)enabled.
+    /// Re-enabling also resets the consecutive-error counter. Call [`persist`]
+    /// afterwards to write the change to disk.
+    pub fn update_job(&self, id: CronJobId, patch: &CronJobPatch) -> OpenFangResult<()> {
+        if patch.is_empty() {
+            return Err(OpenFangError::InvalidInput(
+                "No fields to update".to_string(),
+            ));
+        }
+        // Serialize concurrent edits: without this, two simultaneous updates
+        // interleave read-modify-write and the last writer silently drops the
+        // other's field changes.
+        let _guard = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = self
+            .jobs
+            .get(&id)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| OpenFangError::Internal(format!("Cron job {id} not found")))?;
+
+        if let Some(name) = &patch.name {
+            meta.job.name = name.clone();
+        }
+        if let Some(enabled) = patch.enabled {
+            meta.job.enabled = enabled;
+        }
+        if let Some(schedule) = &patch.schedule {
+            meta.job.schedule = schedule.clone();
+        }
+        if let Some(action) = &patch.action {
+            meta.job.action = action.clone();
+        }
+        if let Some(targets) = &patch.delivery_targets {
+            meta.job.delivery_targets = targets.clone();
+        }
+
+        // Revalidate — the per-agent job-count cap must exclude this job.
+        let agent_count = self
+            .jobs
+            .iter()
+            .filter(|r| r.value().job.agent_id == meta.job.agent_id)
+            .count();
+        let existing_count = agent_count.saturating_sub(1);
+        meta.job
+            .validate(existing_count)
+            .map_err(OpenFangError::InvalidInput)?;
+
+        // Recompute next_run when the schedule changed or the job was enabled.
+        if patch.schedule.is_some() || patch.enabled == Some(true) {
+            meta.job.next_run = Some(compute_next_run(&meta.job.schedule));
+        }
+        if patch.enabled == Some(true) {
+            meta.consecutive_errors = 0;
+        }
+
+        self.jobs.insert(id, meta);
+        Ok(())
     }
 
     /// Replace the multi-destination delivery targets on an existing job.
@@ -1412,5 +1515,165 @@ mod tests {
             after > Utc::now(),
             "try_claim should advance next_run past now for overdue jobs"
         );
+    }
+
+    // -- update_job tests ---------------------------------------------------
+
+    #[test]
+    fn test_update_job_name_and_action() {
+        let (sched, _tmp) = make_scheduler(100);
+        let agent = AgentId::new();
+        let id = sched.add_job(make_job(agent), false).unwrap();
+
+        let patch = CronJobPatch {
+            name: Some("renamed".into()),
+            action: Some(CronAction::SystemEvent {
+                text: "new message".into(),
+            }),
+            ..Default::default()
+        };
+        sched.update_job(id, &patch).unwrap();
+
+        let job = sched.get_job(id).unwrap();
+        assert_eq!(job.name, "renamed");
+        assert_eq!(job.agent_id, agent, "ownership must be preserved");
+        match job.action {
+            CronAction::SystemEvent { text } => assert_eq!(text, "new message"),
+            _ => panic!("action should have been replaced"),
+        }
+    }
+
+    #[test]
+    fn test_update_job_schedule_recomputes_next_run() {
+        let (sched, _tmp) = make_scheduler(100);
+        let agent = AgentId::new();
+        let id = sched.add_job(make_job(agent), false).unwrap();
+        let before = sched.get_job(id).unwrap();
+        assert!(matches!(
+            before.schedule,
+            CronSchedule::Every { every_secs: 3600 }
+        ));
+
+        let patch = CronJobPatch {
+            schedule: Some(CronSchedule::Every { every_secs: 60 }),
+            ..Default::default()
+        };
+        sched.update_job(id, &patch).unwrap();
+
+        let after = sched.get_job(id).unwrap();
+        assert!(matches!(
+            after.schedule,
+            CronSchedule::Every { every_secs: 60 }
+        ));
+        let delta = after.next_run.unwrap() - before.next_run.unwrap();
+        assert!(
+            delta.num_seconds() < 3600,
+            "next_run should shrink to 60s cadence"
+        );
+    }
+
+    #[test]
+    fn test_update_job_disable() {
+        let (sched, _tmp) = make_scheduler(100);
+        let agent = AgentId::new();
+        let id = sched.add_job(make_job(agent), false).unwrap();
+
+        sched
+            .update_job(
+                id,
+                &CronJobPatch {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!sched.get_job(id).unwrap().enabled);
+    }
+
+    #[test]
+    fn test_update_job_empty_patch_rejected() {
+        let (sched, _tmp) = make_scheduler(100);
+        let agent = AgentId::new();
+        let id = sched.add_job(make_job(agent), false).unwrap();
+
+        let err = sched.update_job(id, &CronJobPatch::default()).unwrap_err();
+        assert!(err.to_string().contains("No fields"));
+    }
+
+    #[test]
+    fn test_update_job_invalid_patch_rejected() {
+        let (sched, _tmp) = make_scheduler(100);
+        let agent = AgentId::new();
+        let id = sched.add_job(make_job(agent), false).unwrap();
+
+        let patch = CronJobPatch {
+            name: Some(String::new()),
+            ..Default::default()
+        };
+        let err = sched.update_job(id, &patch).unwrap_err();
+        assert!(err.to_string().contains("name"));
+        assert_eq!(sched.get_job(id).unwrap().name, "test-job");
+    }
+
+    #[test]
+    fn test_update_job_missing_job() {
+        let (sched, _tmp) = make_scheduler(100);
+        let err = sched
+            .update_job(
+                CronJobId::new(),
+                &CronJobPatch {
+                    name: Some("x".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn test_add_job_rejects_bad_delivery_targets() {
+        use openfang_types::scheduler::CronDeliveryTarget;
+        let (sched, _tmp) = make_scheduler(100);
+        let agent = AgentId::new();
+
+        let mut bad = make_job(agent);
+        bad.delivery_targets = vec![CronDeliveryTarget::Webhook {
+            url: "file:///etc/passwd".into(),
+            auth_header: None,
+        }];
+        assert!(sched.add_job(bad, false).is_err());
+
+        let mut bad = make_job(agent);
+        bad.delivery_targets = vec![CronDeliveryTarget::LocalFile {
+            path: "../../escape.txt".into(),
+            append: false,
+        }];
+        assert!(sched.add_job(bad, false).is_err());
+
+        let mut bad = make_job(agent);
+        bad.delivery_targets = vec![CronDeliveryTarget::Channel {
+            channel_type: "telegram".into(),
+            recipient: String::new(),
+        }];
+        assert!(sched.add_job(bad, false).is_err());
+    }
+
+    #[test]
+    fn test_update_job_rejects_bad_delivery_targets() {
+        use openfang_types::scheduler::CronDeliveryTarget;
+        let (sched, _tmp) = make_scheduler(100);
+        let agent = AgentId::new();
+        let id = sched.add_job(make_job(agent), false).unwrap();
+
+        let patch = CronJobPatch {
+            delivery_targets: Some(vec![CronDeliveryTarget::Webhook {
+                url: "gopher://example.com/x".into(),
+                auth_header: None,
+            }]),
+            ..Default::default()
+        };
+        let err = sched.update_job(id, &patch).unwrap_err();
+        assert!(err.to_string().contains("delivery_targets"));
+        assert!(sched.get_job(id).unwrap().delivery_targets.is_empty());
     }
 }
