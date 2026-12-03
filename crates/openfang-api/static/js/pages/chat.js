@@ -659,7 +659,7 @@ function chatPage() {
             text = self.sanitizeToolText(text);
             // Build tool cards from historical tool data
             var tools = (m.tools || []).map(function(t, idx) {
-              return {
+              var tool = {
                 id: (t.name || 'tool') + '-hist-' + idx,
                 name: t.name || 'unknown',
                 running: false,
@@ -668,6 +668,22 @@ function chatPage() {
                 result: t.result || '',
                 is_error: !!t.is_error
               };
+              if (t.name === 'text_to_speech' && t.result) {
+                try {
+                  var tts = JSON.parse(t.result);
+                  if (tts.saved_to) {
+                    var audioName = String(tts.saved_to).split(/[\\/]/).pop();
+                    tool._audioFile = tts.saved_to;
+                    tool._audioDuration = tts.duration_estimate_ms;
+                    if (audioName) {
+                      tool._audioUrl = '/api/agents/' +
+                        encodeURIComponent(agentId) +
+                        '/output/' + encodeURIComponent(audioName);
+                    }
+                  }
+                } catch(e) { /* not JSON */ }
+              }
+              return tool;
             });
             var images = (m.images || []).map(function(img) {
               return { file_id: img.file_id, filename: img.filename || 'image' };
@@ -926,6 +942,12 @@ function chatPage() {
                     if (ttsResult.saved_to) {
                       lastMsg3.tools[ri]._audioFile = ttsResult.saved_to;
                       lastMsg3.tools[ri]._audioDuration = ttsResult.duration_estimate_ms;
+                      var audioName = String(ttsResult.saved_to).split(/[\\/]/).pop();
+                      if (audioName && this.currentAgent) {
+                        lastMsg3.tools[ri]._audioUrl = '/api/agents/' +
+                          encodeURIComponent(this.currentAgent.id) +
+                          '/output/' + encodeURIComponent(audioName);
+                      }
                     }
                   } catch(e) { /* not JSON */ }
                 }
