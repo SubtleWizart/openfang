@@ -97,6 +97,15 @@ pub struct MediaConfig {
     /// ```
     pub audio_base_url: Option<String>,
 
+    /// Optional model override for audio transcription.
+    ///
+    /// When set, this is used instead of the provider's default model
+    /// (for OpenAI that is `whisper-1`). Useful for local OpenAI-compatible
+    /// servers that expose a different Whisper model name, such as
+    /// Lemonade's `Whisper-Large-v3-Turbo`.
+    #[serde(default)]
+    pub audio_model: Option<String>,
+
     /// Optional override for the OpenAI TTS endpoint base URL.
     ///
     /// When set, replaces `https://api.openai.com` with
@@ -146,6 +155,7 @@ impl Default for MediaConfig {
             image_provider: None,
             audio_provider: None,
             audio_base_url: None,
+            audio_model: None,
             tts_openai_base_url: None,
             tts_elevenlabs_base_url: None,
             image_gen_base_url: None,
@@ -423,6 +433,7 @@ mod tests {
         assert_eq!(config.max_concurrency, 2);
         assert!(config.image_provider.is_none());
         assert!(config.audio_base_url.is_none());
+        assert!(config.audio_model.is_none());
         assert!(config.tts_openai_base_url.is_none());
         assert!(config.tts_elevenlabs_base_url.is_none());
         assert!(config.image_gen_base_url.is_none());
@@ -484,6 +495,7 @@ mod tests {
             "audio_base_url": null
         }"#;
         let parsed: MediaConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.audio_model.is_none());
         assert!(parsed.tts_openai_base_url.is_none());
         assert!(parsed.tts_elevenlabs_base_url.is_none());
         assert!(parsed.image_gen_base_url.is_none());
