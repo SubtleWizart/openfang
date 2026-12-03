@@ -19,15 +19,19 @@ function schedulerPage() {
     history: [],
     historyLoading: false,
 
-    // -- Create Job form --
+    // -- Create/Edit Job form --
     showCreateForm: false,
+    editingJobId: '',
     newJob: {
       name: '',
       cron: '',
       agent_id: '',
       message: '',
       enabled: true,
-      delivery_targets: []
+      delivery_targets: [],
+      scheduleKind: 'cron',
+      scheduleRaw: null,
+      actionKind: 'agent_turn'
     },
     creating: false,
 
@@ -116,6 +120,9 @@ function schedulerPage() {
           id: j.id,
           name: j.name,
           cron: cron,
+          scheduleKind: j.schedule ? (j.schedule.kind || 'cron') : 'cron',
+          scheduleRaw: j.schedule || null,
+          actionKind: j.action ? (j.action.kind || 'agent_turn') : 'agent_turn',
           agent_id: j.agent_id,
           message: j.action ? j.action.message || '' : '',
           enabled: j.enabled,
@@ -195,26 +202,77 @@ function schedulerPage() {
       this.creating = true;
       try {
         var jobName = this.newJob.name;
-        var body = {
-          agent_id: this.newJob.agent_id,
-          name: this.newJob.name,
-          schedule: { kind: 'cron', expr: this.newJob.cron },
-          action: { kind: 'agent_turn', message: this.newJob.message || 'Scheduled task: ' + this.newJob.name },
-          delivery: { kind: 'last_channel' },
-          enabled: this.newJob.enabled
-        };
-        if (this.newJob.delivery_targets && this.newJob.delivery_targets.length) {
-          body.delivery_targets = this.newJob.delivery_targets.map(this.sanitizeTarget);
+        if (this.editingJobId) {
+          var patch = {
+            name: this.newJob.name,
+            // Non-cron schedules (every/at) can't be expressed in the cron
+            // input — send the stored schedule back unchanged so the edit
+            // doesn't corrupt the job kind.
+            schedule: this.newJob.scheduleKind === 'cron'
+              ? { kind: 'cron', expr: this.newJob.cron }
+              : this.newJob.scheduleRaw,
+            enabled: this.newJob.enabled,
+            // Always send the array (possibly empty) so clearing all targets
+            // actually clears them server-side.
+            delivery_targets: (this.newJob.delivery_targets || []).map(this.sanitizeTarget)
+          };
+          // Only agent_turn jobs accept message edits; other action kinds
+          // would be silently converted, so omit the key for them.
+          if (this.newJob.actionKind === 'agent_turn') {
+            patch.message = this.newJob.message || 'Scheduled task: ' + this.newJob.name;
+          }
+          await OpenFangAPI.put('/api/cron/jobs/' + this.editingJobId, patch);
+          OpenFangToast.success('Schedule "' + jobName + '" updated');
+          this.editingJobId = '';
+        } else {
+          var body = {
+            agent_id: this.newJob.agent_id,
+            name: this.newJob.name,
+            schedule: { kind: 'cron', expr: this.newJob.cron },
+            action: { kind: 'agent_turn', message: this.newJob.message || 'Scheduled task: ' + this.newJob.name },
+            delivery: { kind: 'last_channel' },
+            enabled: this.newJob.enabled
+          };
+          if (this.newJob.delivery_targets && this.newJob.delivery_targets.length) {
+            body.delivery_targets = this.newJob.delivery_targets.map(this.sanitizeTarget);
+          }
+          await OpenFangAPI.post('/api/cron/jobs', body);
+          OpenFangToast.success('Schedule "' + jobName + '" created');
         }
-        await OpenFangAPI.post('/api/cron/jobs', body);
         this.showCreateForm = false;
-        this.newJob = { name: '', cron: '', agent_id: '', message: '', enabled: true, delivery_targets: [] };
-        OpenFangToast.success('Schedule "' + jobName + '" created');
+        this.newJob = { name: '', cron: '', agent_id: '', message: '', enabled: true, delivery_targets: [], scheduleKind: 'cron', scheduleRaw: null, actionKind: 'agent_turn' };
         await this.loadJobs();
       } catch(e) {
-        OpenFangToast.error('Failed to create schedule: ' + (e.message || e));
+        OpenFangToast.error('Failed to save schedule: ' + (e.message || e));
       }
       this.creating = false;
+    },
+
+    startEditJob(job) {
+      this.editingJobId = job.id;
+      this.newJob = {
+        name: job.name || '',
+        cron: job.cron || '',
+        agent_id: job.agent_id || '',
+        message: job.message || '',
+        enabled: !!job.enabled,
+        delivery_targets: (job.delivery_targets || []).map(function(t) {
+          return JSON.parse(JSON.stringify(t));
+        }),
+        scheduleKind: job.scheduleKind || 'cron',
+        scheduleRaw: job.scheduleRaw || null,
+        actionKind: job.actionKind || 'agent_turn'
+      };
+      this.showTargetPicker = false;
+      this.draftTarget = null;
+      this.showCreateForm = true;
+    },
+
+    closeJobForm() {
+      this.showCreateForm = false;
+      this.editingJobId = '';
+      this.showTargetPicker = false;
+      this.draftTarget = null;
     },
 
     async toggleJob(job) {

@@ -144,6 +144,10 @@ async fn start_test_server_with_provider(
             "/api/cron/jobs",
             axum::routing::get(routes::list_cron_jobs).post(routes::create_cron_job),
         )
+        .route(
+            "/api/cron/jobs/{id}",
+            axum::routing::delete(routes::delete_cron_job).put(routes::update_cron_job),
+        )
         .layer(axum::middleware::from_fn(middleware::request_logging))
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
@@ -1605,6 +1609,82 @@ async fn test_cron_jobs_delivery_targets_roundtrip() {
     assert_eq!(targets[0]["append"], true);
     assert_eq!(targets[1]["type"], "webhook");
     assert_eq!(targets[1]["url"], "http://example.com/pulse");
+}
+
+/// PUT /api/cron/jobs/{id} updates an existing job in place and preserves
+/// ownership.
+#[tokio::test]
+async fn test_cron_job_update_route() {
+    let server = start_test_server().await;
+    let client = reqwest::Client::new();
+    let agent_id = spawn_test_agent(&server).await;
+
+    let resp = client
+        .post(format!("{}/api/cron/jobs", server.base_url))
+        .json(&serde_json::json!({
+            "agent_id": agent_id,
+            "name": "editable-job",
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "morning" },
+            "delivery": { "kind": "none" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = client
+        .get(format!(
+            "{}/api/cron/jobs?agent_id={}",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let job = body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["name"] == "editable-job")
+        .expect("created job must be listed");
+    let job_id = job["id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .json(&serde_json::json!({
+            "name": "renamed-job",
+            "schedule": "30 8 * * *",
+            "message": "good morning",
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["result"].as_str().unwrap().contains("updated"));
+
+    let resp = client
+        .get(format!(
+            "{}/api/cron/jobs?agent_id={}",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let job = body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == job_id)
+        .expect("updated job must still be listed");
+    assert_eq!(job["name"], "renamed-job");
+    assert_eq!(job["enabled"], false);
+    assert_eq!(job["schedule"]["expr"], "30 8 * * *");
+    assert_eq!(job["action"]["message"], "good morning");
+    assert_eq!(job["agent_id"], agent_id, "ownership must be preserved");
 }
 
 // ---------------------------------------------------------------------------

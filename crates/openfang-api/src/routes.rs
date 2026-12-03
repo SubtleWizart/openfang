@@ -9380,74 +9380,40 @@ pub async fn update_schedule(
         );
     }
 
-    let mut note: Option<&'static str> = None;
-    if let Some(enabled) = req.get("enabled").and_then(|v| v.as_bool()) {
-        if let Err(e) = state.kernel.cron_scheduler.set_enabled(cj_id, enabled) {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": format!("{e}")})),
-            );
-        }
-        let _ = state.kernel.cron_scheduler.persist();
-    }
-
-    // Apply a full replacement of delivery_targets when supplied. Validation
-    // is done up front via serde so a bad entry produces a 400 rather than
-    // silently replacing the list with the valid subset.
-    if let Some(raw_targets) = req.get("delivery_targets") {
-        if !raw_targets.is_array() {
+    // Normalize the legacy key names (`cron` -> `schedule`) then delegate to
+    // the kernel's single update path, which handles name, schedule, message,
+    // enabled and delivery_targets atomically.
+    let mut body = req.clone();
+    if let Some(cron) = req.get("cron").cloned() {
+        if req.get("schedule").is_some() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "delivery_targets must be an array"})),
+                Json(serde_json::json!({"error": "Provide either 'cron' or 'schedule', not both"})),
             );
         }
-        let arr = raw_targets.as_array().unwrap();
-        let mut parsed: Vec<openfang_types::scheduler::CronDeliveryTarget> =
-            Vec::with_capacity(arr.len());
-        for (idx, t) in arr.iter().enumerate() {
-            match serde_json::from_value::<openfang_types::scheduler::CronDeliveryTarget>(t.clone())
-            {
-                Ok(dt) => parsed.push(dt),
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("delivery_targets[{idx}] invalid: {e}")
-                        })),
-                    );
-                }
-            }
-        }
-        if let Err(e) = state
-            .kernel
-            .cron_scheduler
-            .set_delivery_targets(cj_id, parsed)
-        {
+        body["schedule"] = cron;
+    }
+    if let Some(message) = req.get("message").cloned() {
+        body["message"] = message;
+    }
+    body["job_id"] = serde_json::Value::String(id.clone());
+
+    let result = match state.kernel.cron_update(&id, body).await {
+        Ok(result) => result,
+        Err(e) => {
             return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": format!("{e}")})),
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e})),
             );
         }
-        let _ = state.kernel.cron_scheduler.persist();
-    }
+    };
 
-    if req.get("name").is_some()
-        || req.get("cron").is_some()
-        || req.get("agent_id").is_some()
-        || req.get("message").is_some()
-    {
-        note = Some("Only 'enabled' and 'delivery_targets' are mutable; delete and recreate to change other fields.");
-    }
-
-    let mut body = serde_json::json!({"status": "updated", "schedule_id": id});
-    if let Some(n) = note {
-        body["note"] = serde_json::Value::String(n.to_string());
-    }
+    let mut out = serde_json::json!({"status": "updated", "schedule_id": id, "result": result});
     // Echo the new view so callers can confirm without a second GET.
     if let Some(job) = state.kernel.cron_scheduler.get_job(cj_id) {
-        body["schedule"] = cron_job_to_schedule_view(&state.kernel, &job);
+        out["schedule"] = cron_job_to_schedule_view(&state.kernel, &job);
     }
-    (StatusCode::OK, Json(body))
+    (StatusCode::OK, Json(out))
 }
 
 /// DELETE /api/schedules/:id — Remove a scheduled job from the cron scheduler.
@@ -11351,6 +11317,41 @@ pub async fn create_cron_job(
             StatusCode::CREATED,
             Json(serde_json::json!({"result": result})),
         ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        ),
+    }
+}
+
+/// PUT /api/cron/jobs/{id} — Update an existing cron job.
+pub async fn update_cron_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    // 404 for unknown jobs (rather than a generic 400 from the update path).
+    let cj_id = match uuid::Uuid::parse_str(&id) {
+        Ok(u) => openfang_types::scheduler::CronJobId(u),
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invalid job ID"})),
+            );
+        }
+    };
+    if state.kernel.cron_scheduler.get_job(cj_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Cron job not found"})),
+        );
+    }
+    let mut body = body;
+    if body.get("job_id").is_none() {
+        body["job_id"] = serde_json::Value::String(id.clone());
+    }
+    match state.kernel.cron_update(&id, body).await {
+        Ok(result) => (StatusCode::OK, Json(serde_json::json!({"result": result}))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": e})),

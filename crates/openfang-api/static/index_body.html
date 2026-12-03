@@ -1787,6 +1787,7 @@
                             </button>
                             <button class="btn btn-ghost btn-sm" @click="toggleJob(job)" x-text="job.enabled ? 'Pause' : 'Enable'"></button>
                             <button class="btn btn-ghost btn-sm" @click="toggleExpand(job)" x-text="expandedJobId === job.id ? 'Hide' : 'Details'"></button>
+                            <button class="btn btn-ghost btn-sm" @click="startEditJob(job)">Edit</button>
                             <button class="btn btn-ghost btn-sm" @click="startEditTargets(job)">Targets</button>
                             <button class="btn btn-danger btn-sm" @click="deleteJob(job)">Del</button>
                           </div>
@@ -1807,11 +1808,11 @@
 
             <!-- Create Job Modal -->
             <template x-if="showCreateForm">
-              <div class="modal-overlay" @click.self="showCreateForm = false" @keydown.escape.window="showCreateForm = false">
+              <div class="modal-overlay" @click.self="closeJobForm()" @keydown.escape.window="closeJobForm()">
                 <div class="modal">
                   <div class="modal-header">
-                    <h3>Create Scheduled Job</h3>
-                    <button class="modal-close" @click="showCreateForm = false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
+                    <h3 x-text="editingJobId ? 'Edit Scheduled Job' : 'Create Scheduled Job'"></h3>
+                    <button class="modal-close" @click="closeJobForm()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
                   </div>
 
                   <div class="form-group">
@@ -1821,9 +1822,10 @@
 
                   <div class="form-group">
                     <label>Cron Expression</label>
-                    <input class="form-input" x-model="newJob.cron" placeholder="0 9 * * 1-5" style="font-family:monospace">
-                    <div class="text-xs text-dim mt-1" x-show="newJob.cron" x-text="describeCron(newJob.cron)"></div>
-                    <div class="text-xs text-dim mt-1">Format: <code>minute hour day-of-month month day-of-week</code></div>
+                    <input class="form-input" x-model="newJob.cron" placeholder="0 9 * * 1-5" style="font-family:monospace" :disabled="editingJobId && newJob.scheduleKind !== 'cron'">
+                    <div class="text-xs text-dim mt-1" x-show="newJob.cron && (!editingJobId || newJob.scheduleKind === 'cron')" x-text="describeCron(newJob.cron)"></div>
+                    <div class="text-xs text-dim mt-1" x-show="!editingJobId">Format: <code>minute hour day-of-month month day-of-week</code></div>
+                    <div class="text-xs text-dim mt-1" x-show="editingJobId && newJob.scheduleKind !== 'cron'">This job uses a non-cron schedule (<span x-text="newJob.scheduleKind"></span>); the schedule is kept unchanged — only name, message, status and targets are editable.</div>
                   </div>
 
                   <div class="form-group">
@@ -1835,7 +1837,7 @@
                     </div>
                   </div>
 
-                  <div class="form-group">
+                  <div class="form-group" x-show="!editingJobId">
                     <label>Target Agent</label>
                     <select class="form-select" x-model="newJob.agent_id">
                       <option value="">Any available agent</option>
@@ -1845,11 +1847,17 @@
                     </select>
                     <div class="text-xs text-dim mt-1" x-show="!availableAgents.length">No agents running. <a href="#agents" style="color:var(--accent)">Spawn one first.</a></div>
                   </div>
+                  <div class="form-group" x-show="editingJobId">
+                    <label>Target Agent</label>
+                    <input class="form-input" :value="agentName(newJob.agent_id)" disabled>
+                    <div class="text-xs text-dim mt-1">The owning agent is fixed when a job is created and cannot be reassigned.</div>
+                  </div>
 
                   <div class="form-group">
                     <label>Message to Send</label>
-                    <textarea class="form-textarea" x-model="newJob.message" placeholder="Generate and email the daily status report..." rows="3"></textarea>
-                    <div class="text-xs text-dim mt-1">The message sent to the agent each time this job runs.</div>
+                    <textarea class="form-textarea" x-model="newJob.message" placeholder="Generate and email the daily status report..." rows="3" :disabled="editingJobId && newJob.actionKind !== 'agent_turn'"></textarea>
+                    <div class="text-xs text-dim mt-1" x-show="!editingJobId || newJob.actionKind === 'agent_turn'">The message sent to the agent each time this job runs.</div>
+                    <div class="text-xs text-dim mt-1" x-show="editingJobId && newJob.actionKind !== 'agent_turn'">This job runs a <span x-text="newJob.actionKind"></span> action, not an agent turn — the message is not editable.</div>
                   </div>
 
                   <div class="form-group">
@@ -1958,8 +1966,9 @@
                   </div>
 
                   <button class="btn btn-primary btn-block mt-4" @click="createJob()" :disabled="creating">
-                    <span x-show="!creating">Create Schedule</span>
-                    <span x-show="creating">Creating...</span>
+                    <span x-show="!creating && !editingJobId">Create Schedule</span>
+                    <span x-show="!creating && editingJobId">Save Changes</span>
+                    <span x-show="creating">Saving...</span>
                   </button>
                 </div>
               </div>
