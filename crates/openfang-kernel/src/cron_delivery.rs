@@ -61,6 +61,10 @@ pub struct CronDeliveryEngine {
     channel_bridge: Arc<dyn ChannelBridgeHandle>,
     /// Shared HTTP client for webhook delivery.
     http: reqwest::Client,
+    /// Directory that `LocalFile` targets are confined to. When set, `..`
+    /// components are rejected and absolute paths must resolve underneath it
+    /// (defense against agents writing outside the daemon data dir).
+    file_output_dir: Option<std::path::PathBuf>,
 }
 
 impl CronDeliveryEngine {
@@ -75,7 +79,16 @@ impl CronDeliveryEngine {
         Self {
             channel_bridge,
             http,
+            file_output_dir: None,
         }
+    }
+
+    /// Confine `LocalFile` targets underneath `dir` (created on demand).
+    /// Relative paths are joined to it; absolute paths must resolve inside
+    /// it; `..` components are always rejected.
+    pub fn with_file_output_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.file_output_dir = Some(dir);
+        self
     }
 
     /// Build a new engine with an explicit HTTP client — used by tests.
@@ -86,6 +99,7 @@ impl CronDeliveryEngine {
         Self {
             channel_bridge,
             http,
+            file_output_dir: None,
         }
     }
 
@@ -154,13 +168,19 @@ impl CronDeliveryEngine {
             }
             CronDeliveryTarget::LocalFile { path, append } => {
                 let desc = format!("file:{path}");
-                match deliver_local_file(Path::new(path), *append, output).await {
-                    Ok(()) => {
-                        debug!(target = %desc, "Cron fan-out: file write ok");
-                        DeliveryResult::ok(desc)
-                    }
+                match self.resolve_output_path(path).await {
+                    Ok(resolved) => match deliver_local_file(&resolved, *append, output).await {
+                        Ok(()) => {
+                            debug!(target = %desc, "Cron fan-out: file write ok");
+                            DeliveryResult::ok(desc)
+                        }
+                        Err(e) => {
+                            warn!(target = %desc, error = %e, "Cron fan-out: file write failed");
+                            DeliveryResult::err(desc, e)
+                        }
+                    },
                     Err(e) => {
-                        warn!(target = %desc, error = %e, "Cron fan-out: file write failed");
+                        warn!(target = %desc, error = %e, "Cron fan-out: file path rejected");
                         DeliveryResult::err(desc, e)
                     }
                 }
@@ -196,6 +216,63 @@ impl CronDeliveryEngine {
     }
 }
 
+impl CronDeliveryEngine {
+    /// Resolve a `LocalFile` target path against the configured output dir.
+    ///
+    /// Without a configured dir (tests), the path is used verbatim. With a
+    /// dir: `..` components are rejected, relative paths are joined to the
+    /// dir, and absolute paths must canonicalize underneath it (symlink
+    /// escape resistant). The dir is created on demand.
+    async fn resolve_output_path(&self, path: &str) -> Result<std::path::PathBuf, String> {
+        let dir = match &self.file_output_dir {
+            None => return Ok(std::path::PathBuf::from(path)),
+            Some(d) => d,
+        };
+        let p = Path::new(path);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("file path must not contain '..'".to_string());
+        }
+        // Ensure the root exists so canonicalization works.
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| format!("create output dir failed: {e}"))?;
+        let canon_dir = dir
+            .canonicalize()
+            .map_err(|e| format!("resolve output dir failed: {e}"))?;
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            canon_dir.join(p)
+        };
+        // Canonicalize the target (or its parent for new files) and confine.
+        let canon_target = if candidate.exists() {
+            candidate
+                .canonicalize()
+                .map_err(|e| format!("resolve file path failed: {e}"))?
+        } else {
+            let parent = candidate
+                .parent()
+                .ok_or_else(|| "invalid file path: no parent".to_string())?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("create parent dir failed: {e}"))?;
+            let canon_parent = parent
+                .canonicalize()
+                .map_err(|e| format!("resolve parent dir failed: {e}"))?;
+            match candidate.file_name() {
+                Some(name) => canon_parent.join(name),
+                None => return Err("invalid file path: no filename".to_string()),
+            }
+        };
+        if !canon_target.starts_with(&canon_dir) {
+            return Err("file path escapes the cron output directory".to_string());
+        }
+        Ok(canon_target)
+    }
+}
+
 /// Render an email subject from an optional template. `{job}` is the only
 /// supported placeholder; everything else passes through unchanged.
 fn render_subject(template: Option<&str>, job_name: &str) -> String {
@@ -215,6 +292,10 @@ async fn deliver_webhook(
     job_name: &str,
     output: &str,
 ) -> Result<(), String> {
+    // Webhook guard: cron targets are agent-controlled. Cloud metadata
+    // endpoints are always blocked; LAN/loopback targets are allowed (they
+    // are the legitimate webhook use case). Same policy as gateway HTTP.
+    openfang_runtime::web_fetch::check_webhook_url(url)?;
     let payload = serde_json::json!({
         "job": job_name,
         "output": output,
@@ -486,6 +567,61 @@ mod tests {
     }
 
     // -- Channel target ------------------------------------------------------
+
+    #[tokio::test]
+    async fn webhook_metadata_endpoint_blocked() {
+        let target = CronDeliveryTarget::Webhook {
+            url: "http://169.254.169.254/latest/meta-data/".to_string(),
+            auth_header: None,
+        };
+        let engine = test_engine(MockBridge::new());
+        let results = engine.deliver(&[target], "job", "output").await;
+        assert!(!results[0].success);
+        let err = results[0].error.as_deref().unwrap_or("");
+        assert!(err.contains("blocked"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn localfile_confined_to_output_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outdir = tmp.path().join("cron-output");
+        let engine =
+            CronDeliveryEngine::new(MockBridge::new()).with_file_output_dir(outdir.clone());
+
+        // Relative path lands inside the dir.
+        let ok_target = CronDeliveryTarget::LocalFile {
+            path: "sub/out.txt".to_string(),
+            append: false,
+        };
+        let results = engine.deliver(&[ok_target], "job", "hello").await;
+        assert!(results[0].success, "got: {:?}", results[0].error);
+        assert!(outdir.join("sub/out.txt").exists());
+
+        // Absolute path outside the dir is rejected.
+        let outside = CronDeliveryTarget::LocalFile {
+            path: "/tmp/definitely-outside-cron-output.txt".to_string(),
+            append: false,
+        };
+        let results = engine.deliver(&[outside], "job", "hello").await;
+        assert!(!results[0].success);
+        assert!(
+            results[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("escapes"),
+            "got: {:?}",
+            results[0].error
+        );
+
+        // `..` traversal is rejected.
+        let traversal = CronDeliveryTarget::LocalFile {
+            path: "../escape.txt".to_string(),
+            append: false,
+        };
+        let results = engine.deliver(&[traversal], "job", "hello").await;
+        assert!(!results[0].success);
+    }
 
     #[tokio::test]
     async fn channel_target_invokes_bridge() {

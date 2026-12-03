@@ -7132,7 +7132,11 @@ async fn cron_fan_out_targets(
         Arc::new(KernelCronBridge {
             kernel: kernel.clone(),
         });
-    let engine = crate::cron_delivery::CronDeliveryEngine::new(bridge);
+    // Confine LocalFile fan-out targets underneath the daemon data dir so
+    // agent-configured jobs cannot write outside it.
+    let output_dir = kernel.config.home_dir.join("cron-output");
+    let engine =
+        crate::cron_delivery::CronDeliveryEngine::new(bridge).with_file_output_dir(output_dir);
     let results = engine.deliver(targets, job_name, output).await;
     let total = results.len();
     let failures = results.iter().filter(|r| !r.success).count();
@@ -7464,6 +7468,101 @@ impl KernelHandle for OpenFangKernel {
         }
 
         Ok(())
+    }
+
+    async fn cron_update(&self, job_id: &str, patch: serde_json::Value) -> Result<String, String> {
+        use crate::cron::CronJobPatch;
+        use openfang_types::scheduler::{CronAction, CronDeliveryTarget, CronJobId, CronSchedule};
+
+        let id =
+            CronJobId(uuid::Uuid::parse_str(job_id).map_err(|e| format!("Invalid job ID: {e}"))?);
+
+        // Reject attempts to change immutable ownership (fail loudly rather
+        // than silently ignoring the key).
+        if patch.get("agent_id").is_some() {
+            return Err(
+                "agent_id is immutable: delete and recreate to change ownership".to_string(),
+            );
+        }
+
+        let mut p = CronJobPatch::default();
+        if let Some(name) = patch.get("name").and_then(|v| v.as_str()) {
+            p.name = Some(name.to_string());
+        }
+        if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
+            p.enabled = Some(enabled);
+        }
+        if let Some(sched_val) = patch.get("schedule") {
+            let schedule: CronSchedule = if let Some(s) = sched_val.as_str() {
+                // Preserve the stored timezone when only the expression is
+                // being edited; a full object replaces everything.
+                let tz = self
+                    .cron_scheduler
+                    .get_job(id)
+                    .and_then(|j| match j.schedule {
+                        CronSchedule::Cron { tz, .. } => tz,
+                        _ => None,
+                    });
+                CronSchedule::Cron {
+                    expr: s.to_string(),
+                    tz,
+                }
+            } else {
+                serde_json::from_value(sched_val.clone())
+                    .map_err(|e| format!("Invalid schedule: {e}"))?
+            };
+            p.schedule = Some(schedule);
+        }
+        if let Some(msg) = patch.get("message").and_then(|v| v.as_str()) {
+            // A message edit only makes sense on AgentTurn actions — refuse
+            // to silently convert SystemEvent/WorkflowRun jobs.
+            let existing = self.cron_scheduler.get_job(id);
+            let (model_override, timeout_secs) = match existing.map(|j| j.action) {
+                Some(CronAction::AgentTurn {
+                    model_override,
+                    timeout_secs,
+                    ..
+                }) => (model_override, timeout_secs),
+                Some(_) => return Err("message can only be edited on agent_turn jobs".to_string()),
+                None => return Err(format!("Cron job '{job_id}' not found")),
+            };
+            p.action = Some(CronAction::AgentTurn {
+                message: msg.to_string(),
+                model_override,
+                timeout_secs,
+            });
+        }
+        if let Some(raw_targets) = patch.get("delivery_targets") {
+            let targets = raw_targets
+                .as_array()
+                .ok_or("Invalid delivery_targets: expected an array")?;
+            let parsed: Vec<CronDeliveryTarget> =
+                serde_json::from_value(serde_json::Value::Array(targets.clone()))
+                    .map_err(|e| format!("Invalid delivery_targets: {e}"))?;
+            // Fail fast on metadata-bound webhook targets (delivery rechecks).
+            for t in &parsed {
+                if let CronDeliveryTarget::Webhook { url, .. } = t {
+                    openfang_runtime::web_fetch::check_webhook_url(url)
+                        .map_err(|e| format!("Invalid delivery_targets: {e}"))?;
+                }
+            }
+            p.delivery_targets = Some(parsed);
+        }
+
+        self.cron_scheduler
+            .update_job(id, &p)
+            .map_err(|e| format!("{e}"))?;
+
+        // Persist after updating
+        if let Err(e) = self.cron_scheduler.persist() {
+            tracing::warn!("Failed to persist cron jobs: {e}");
+        }
+
+        Ok(serde_json::json!({
+            "job_id": job_id,
+            "status": "updated"
+        })
+        .to_string())
     }
 
     async fn hand_list(&self) -> Result<Vec<serde_json::Value>, String> {
