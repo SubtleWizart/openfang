@@ -7104,6 +7104,7 @@ pub async fn mcp_http(
             Some(&state.kernel.browser_ctx),
             None,
             None,
+            None, // shared_root — MCP tools are sandboxed by their own server
             Some(&state.kernel.media_engine),
             None, // exec_policy
             if state.kernel.config.tts.enabled {
@@ -7117,6 +7118,7 @@ pub async fn mcp_http(
                 None
             },
             Some(&*state.kernel.process_manager),
+            None, // state_dir — MCP tools are sandboxed by their own server
         )
         .await;
 

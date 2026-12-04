@@ -369,6 +369,8 @@ fn generate_identity_files(workspace: &Path, manifest: &AgentManifest) {
          - Store important context in memory (memory_store) proactively.\n\
          - Search memory (memory_recall) before asking the user for context they may have given before.\n\n\
          ## Tool Usage Protocols\n\
+         - Use built-in file tools for your workspace (`workspace:` or a bare relative path) and the shared workspace (`shared:`).\n\
+         - Use MCP filesystem tools only for external directories outside those roots.\n\
          - file_read BEFORE file_write \u{2014} always understand what exists.\n\
          - web_search for current info, web_fetch for specific URLs.\n\
          - browser_* for interactive sites that need clicks/forms.\n\
@@ -1220,6 +1222,19 @@ impl OpenFangKernel {
         let initial_bindings = config.bindings.clone();
         let initial_broadcast = config.broadcast.clone();
         let auto_reply_engine = crate::auto_reply::AutoReplyEngine::new(config.auto_reply.clone());
+
+        // Ensure the configured shared workspace exists so sandbox
+        // canonicalization succeeds on first use.
+        if let Some(shared) = config.effective_shared_workspace() {
+            if let Err(e) = std::fs::create_dir_all(&shared) {
+                warn!(
+                    path = %shared.display(),
+                    "Failed to create shared workspace: {e}"
+                );
+            } else {
+                info!(path = %shared.display(), "Shared workspace ready");
+            }
+        }
 
         let kernel = Self {
             config,
@@ -2240,6 +2255,11 @@ impl OpenFangKernel {
                     String::new()
                 },
                 workspace_path: manifest.workspace.as_ref().map(|p| p.display().to_string()),
+                shared_workspace_path: self
+                    .config
+                    .effective_shared_workspace()
+                    .map(|p| p.display().to_string()),
+                state_dir_path: manifest.state_dir.as_ref().map(|p| p.display().to_string()),
                 soul_md: manifest
                     .state_dir
                     .as_ref()
@@ -2388,6 +2408,7 @@ impl OpenFangKernel {
                 Some(&kernel_clone.browser_ctx),
                 kernel_clone.embedding_driver.as_deref(),
                 manifest.workspace.as_deref(),
+                kernel_clone.config.effective_shared_workspace().as_deref(),
                 Some(&phase_cb),
                 Some(&kernel_clone.media_engine),
                 if kernel_clone.config.tts.enabled {
@@ -2823,6 +2844,11 @@ impl OpenFangKernel {
                     String::new()
                 },
                 workspace_path: manifest.workspace.as_ref().map(|p| p.display().to_string()),
+                shared_workspace_path: self
+                    .config
+                    .effective_shared_workspace()
+                    .map(|p| p.display().to_string()),
+                state_dir_path: manifest.state_dir.as_ref().map(|p| p.display().to_string()),
                 soul_md: manifest
                     .state_dir
                     .as_ref()
@@ -2983,6 +3009,7 @@ impl OpenFangKernel {
             Some(&self.browser_ctx),
             self.embedding_driver.as_deref(),
             manifest.workspace.as_deref(),
+            self.config.effective_shared_workspace().as_deref(),
             None, // on_phase callback
             Some(&self.media_engine),
             if self.config.tts.enabled {
@@ -6529,13 +6556,23 @@ impl OpenFangKernel {
         // Add filesystem-specific guidance when a filesystem MCP server is connected
         let has_filesystem = servers.keys().any(|s| s.contains("filesystem"));
         if has_filesystem {
-            summary.push_str(
-                "IMPORTANT: For accessing files OUTSIDE your workspace directory, you MUST use \
-                 the MCP filesystem tools (e.g. mcp_filesystem_read_file, mcp_filesystem_list_directory) \
-                 instead of the built-in file_read/file_list/file_write tools, which are restricted to \
-                 the workspace. The MCP filesystem server has been granted access to specific directories \
-                 by the user.",
-            );
+            if let Some(shared) = self.config.effective_shared_workspace() {
+                summary.push_str(&format!(
+                    "IMPORTANT: Your workspace and the shared workspace ({}) are accessed with the \
+                     built-in file_read/file_write/file_list/file_search tools. Use `workspace:` or \
+                     a bare relative path for your workspace and `shared:` for the shared workspace. \
+                     Do not use MCP filesystem tools for those roots. Use MCP filesystem tools only \
+                     for external directories outside both roots that the MCP server was granted.",
+                    shared.display()
+                ));
+            } else {
+                summary.push_str(
+                    "IMPORTANT: Your workspace is accessed with the built-in \
+                     file_read/file_write/file_list/file_search tools. Use those first. \
+                     Use MCP filesystem tools only for paths OUTSIDE your workspace that the \
+                     MCP server was explicitly granted.",
+                );
+            }
         }
         summary
     }

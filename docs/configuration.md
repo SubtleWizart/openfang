@@ -15,6 +15,7 @@ Complete reference for `config.toml`, covering every configurable field in the O
   - [\[default\_model\]](#default_model)
   - [\[memory\]](#memory)
   - [\[network\]](#network)
+  - [Shared Workspace](#shared-workspace)
   - [\[web\]](#web)
   - [\[channels\]](#channels)
   - [\[\[mcp\_servers\]\]](#mcp_servers)
@@ -241,6 +242,7 @@ These fields sit at the root of `config.toml` (not inside any `[section]`).
 | `mode` | string | `"default"` | Kernel operating mode. See below. |
 | `language` | string | `"en"` | Language/locale code for CLI output and system messages. |
 | `usage_footer` | string | `"full"` | Controls usage info appended to responses. See below. |
+| `shared_workspace` | path | unset | Shared team workspace accessible to all agents through the built-in file tools. See [Shared Workspace](#shared-workspace). |
 
 **`mode` values:**
 
@@ -377,6 +379,42 @@ shared_secret = "my-cluster-secret"
 | `mdns_enabled` | bool | `true` | Enable mDNS for automatic local network peer discovery. |
 | `max_peers` | u32 | `50` | Maximum number of simultaneously connected peers. |
 | `shared_secret` | string | `""` (empty) | Pre-shared secret for OFP HMAC-SHA256 mutual authentication. **Required** when `network_enabled = true`. Both sides must use the same secret. Redacted in logs. |
+
+---
+
+### Shared Workspace
+
+`shared_workspace` gives every agent a common directory for collaboration. It is a top-level field, not a section:
+
+```toml
+shared_workspace = "~/.openfang/workspaces/shared"
+```
+
+OpenFang creates the directory at startup if it does not exist.
+
+The built-in file tools understand three logical roots:
+
+| Prefix | Root | Example |
+|--------|------|---------|
+| `workspace:` or no prefix | Per-agent workspace | `workspace:notes/todo.md` |
+| `shared:` | Shared team workspace | `shared:Projects/plan.md` |
+| `state:` | Private per-agent state | `state:memory/today.md` |
+
+This applies to `file_read`, `file_write`, `file_list`, `file_search`, `create_directory`, `apply_patch`, channel attachments, and speech-to-text input.
+
+```json
+{"path": "shared:Projects/plan.md"}
+{"path": "shared:", "pattern": "*.md", "content": "roadmap"}
+{"path": "state:", "pattern": "*.md"}
+```
+
+Search results are returned with the same prefix, for example `shared:Projects/plan.md:12: roadmap item`, so they can be passed directly to another file tool.
+
+**Tool preference:** use the built-in file tools for the workspace and shared workspace. Use MCP filesystem tools only for external directories outside those roots. This avoids the common failure mode where an agent uses `mcp_filesystem_*` for its own workspace or the shared area.
+
+**Sandboxing:** `..` components are rejected, symlinks that escape the allowed roots are blocked, and paths outside the workspace/shared/state roots are denied. The shared workspace is writable by all agents.
+
+**Windows paths:** only the exact prefixes `workspace:`, `shared:`, and `state:` are interpreted. Drive letters such as `C:\...` are treated as literal paths.
 
 ---
 

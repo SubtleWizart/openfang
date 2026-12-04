@@ -304,6 +304,7 @@ pub async fn run_agent_loop(
     browser_ctx: Option<&crate::browser::BrowserManager>,
     embedding_driver: Option<&(dyn EmbeddingDriver + Send + Sync)>,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
     on_phase: Option<&PhaseCallback>,
     media_engine: Option<&crate::media_understanding::MediaEngine>,
     tts_engine: Option<&crate::tts::TtsEngine>,
@@ -943,11 +944,13 @@ pub async fn run_agent_loop(
                             Some(&hand_allowed_env)
                         },
                         workspace_root,
+                        shared_root,
                         media_engine,
                         effective_exec_policy,
                         tts_engine,
                         docker_config,
                         process_manager,
+                        manifest.state_dir.as_deref(),
                     );
                     let result = match timeout_opt {
                         Some(timeout) => {
@@ -1532,6 +1535,7 @@ pub async fn run_agent_loop_streaming(
     browser_ctx: Option<&crate::browser::BrowserManager>,
     embedding_driver: Option<&(dyn EmbeddingDriver + Send + Sync)>,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
     on_phase: Option<&PhaseCallback>,
     media_engine: Option<&crate::media_understanding::MediaEngine>,
     tts_engine: Option<&crate::tts::TtsEngine>,
@@ -2152,11 +2156,13 @@ pub async fn run_agent_loop_streaming(
                             Some(&hand_allowed_env)
                         },
                         workspace_root,
+                        shared_root,
                         media_engine,
                         effective_exec_policy,
                         tts_engine,
                         docker_config,
                         process_manager,
+                        manifest.state_dir.as_deref(),
                     );
                     let result = match timeout_opt {
                         Some(timeout) => {
@@ -3813,6 +3819,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
@@ -3866,6 +3873,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
@@ -3921,6 +3929,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
@@ -3974,6 +3983,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
@@ -4012,7 +4022,7 @@ mod tests {
             &memory,
             driver,
             &[],
-            None,
+            None, // kernel
             tx,
             None,
             None,
@@ -4020,6 +4030,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
@@ -4149,6 +4160,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
@@ -4196,6 +4208,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // context_window_tokens
             None, // process_manager
             None, // user_content_blocks
@@ -4238,7 +4251,7 @@ mod tests {
             &memory,
             driver,
             &[],
-            None,
+            None, // kernel
             tx,
             None,
             None,
@@ -4246,6 +4259,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
@@ -5222,6 +5236,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
@@ -5291,15 +5306,16 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            None, // workspace_root
+            None, // shared_root
+            None, // on_phase
+            None, // media_engine
+            None, // tts_engine
+            None, // docker_config
+            None, // hooks
+            None, // context_window_tokens
+            None, // process_manager
+            None, // user_content_blocks
         )
         .await
         .expect("Agent loop should recover nested XML tool calls");
@@ -5363,14 +5379,15 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            None, // workspace_root
+            None, // shared_root
+            None, // on_phase
+            None, // media_engine
+            None, // tts_engine
+            None, // docker_config
+            None, // hooks
+            None, // context_window_tokens
+            None, // process_manager
             None, // user_content_blocks
         )
         .await
@@ -5419,7 +5436,7 @@ mod tests {
             &memory,
             driver,
             &tools,
-            None,
+            None, // kernel
             tx,
             None,
             None,
@@ -5427,6 +5444,7 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // on_phase
             None, // media_engine
             None, // tts_engine
