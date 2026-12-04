@@ -15,6 +15,7 @@ Complete reference for `config.toml`, covering every configurable field in the O
   - [\[default\_model\]](#default_model)
   - [\[memory\]](#memory)
   - [\[network\]](#network)
+  - [Shared Workspace](#shared-workspace)
   - [\[web\]](#web)
   - [\[channels\]](#channels)
   - [\[\[mcp\_servers\]\]](#mcp_servers)
