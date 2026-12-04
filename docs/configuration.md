@@ -17,6 +17,7 @@ Complete reference for `config.toml`, covering every configurable field in the O
   - [\[network\]](#network)
   - [Shared Workspace](#shared-workspace)
   - [Filesystem Safety](#filesystem-safety)
+  - [\[tool\_timeouts\]](#tool_timeouts)
   - [\[web\]](#web)
   - [\[channels\]](#channels)
   - [\[\[mcp\_servers\]\]](#mcp_servers)
@@ -133,6 +134,11 @@ bootstrap_peers = []
 mdns_enabled = true
 max_peers = 50
 shared_secret = ""                   # Required when network_enabled = true
+
+# --- Tool Timeouts ---
+[tool_timeouts]
+default_secs = 120                   # Regular tools (0 disables the timeout)
+agent_secs = 600                     # Inter-agent tools (e.g. 7200 for slow local models)
 
 # --- Web Tools ---
 [web]
@@ -453,6 +459,27 @@ tool_blocklist = ["file_delete", "file_move"]
 `.backups/` and `.trash/` are hidden directories and are skipped by `file_search` unless `include_hidden = true`. Prune them periodically.
 
 **Shell caveat:** `shell_exec` and `process_start` can bypass these file tools if the exec allowlist permits interpreters or wrapper commands such as `python`, `node`, `npm`, `uv`, `env`, `find`, or `timeout`. Keep the exec allowlist narrow, restrict `shell_exec` per agent, or require approval for shell tools.
+
+### `[tool_timeouts]`
+
+Controls how long tool executions may run before they are cancelled. Both
+values are in seconds. Setting a value to `0` disables the timeout for that
+class of tool, letting it run until it finishes on its own.
+
+```toml
+[tool_timeouts]
+default_secs = 120
+agent_secs = 600
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `default_secs` | u64 | `120` | Timeout for regular tools (browser, shell, file operations, etc.). |
+| `agent_secs` | u64 | `600` | Timeout for inter-agent tools (`agent_send`, `agent_spawn`), which may run a full agent loop on the target. Raise this for slow local inference (for example `7200`). |
+
+The `OPENFANG_TOOL_TIMEOUT_SECS` and `OPENFANG_AGENT_TOOL_TIMEOUT_SECS` env
+vars take precedence over these values. Changes require a restart; this
+section is not hot-reloaded.
 
 ---
 
