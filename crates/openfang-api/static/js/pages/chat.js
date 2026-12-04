@@ -996,20 +996,35 @@ function chatPage() {
           if (data.context_pressure) {
             this.contextPressure = data.context_pressure;
           }
-          // Collect streamed text before removing streaming messages
+          // Finalize the streaming message in place instead of removing it
+          // and pushing a replacement. The message list is keyed by msg.id,
+          // so replacing it tears down the tool card DOM — including a TTS
+          // <audio> element that may still be playing.
           var streamedText = '';
-          var streamedTools = [];
+          var streamers = [];
           this.messages.forEach(function(m) {
-            if (m.streaming && !m.thinking && m.role === 'agent') {
-              streamedText += m.text || '';
-              streamedTools = streamedTools.concat(m.tools || []);
+            if (m.streaming && m.role === 'agent') {
+              if (!m.thinking) streamedText += m.text || '';
+              streamers.push(m);
             }
           });
+          var keep = streamers.length ? streamers[streamers.length - 1] : null;
+          // Fold tool cards from any earlier streamed messages into the one
+          // we keep. In the normal one-message-per-turn flow this is a no-op.
+          if (keep) {
+            var extraTools = [];
+            streamers.forEach(function(m) {
+              if (m !== keep) extraTools = extraTools.concat(m.tools || []);
+            });
+            if (extraTools.length) {
+              keep.tools = extraTools.concat(keep.tools || []);
+            }
+          }
+          var streamedTools = keep ? (keep.tools || []) : [];
           streamedTools.forEach(function(t) {
             t.running = false;
-            // The final response re-renders the tool card. The live TTS
-            // element already autoplayed when the result arrived, so clear
-            // the flag to prevent a second playback on re-render.
+            // The live TTS element already autoplayed when the result
+            // arrived; clear the flag so a re-render cannot restart it.
             t._audioAutoplay = false;
             // Text-detected tool calls (model leaked as text) — mark as not executed
             if (t.id && t.id.indexOf('-txt-') !== -1 && !t.result) {
@@ -1017,7 +1032,6 @@ function chatPage() {
               t.is_error = true;
             }
           });
-          this.messages = this.messages.filter(function(m) { return !m.thinking && !m.streaming; });
           var meta = (data.input_tokens || 0) + ' in / ' + (data.output_tokens || 0) + ' out';
           if (data.cost_usd != null) meta += ' | $' + data.cost_usd.toFixed(4);
           if (data.iterations) meta += ' | ' + data.iterations + ' iter';
@@ -1026,11 +1040,27 @@ function chatPage() {
           var finalText = (data.content && data.content.trim()) ? data.content : streamedText;
           // Strip raw function-call JSON that some models leak as text
           finalText = this.sanitizeToolText(finalText);
-          // If text is empty but tools ran, show a summary
-          if (!finalText.trim() && streamedTools.length) {
-            finalText = '';
+          if (keep) {
+            keep.text = finalText;
+            keep.meta = meta;
+            keep.thinking = false;
+            keep.streaming = false;
+            keep.ts = Date.now();
           }
-          this.messages.push({ id: ++msgId, role: 'agent', text: finalText, meta: meta, tools: streamedTools, ts: Date.now() });
+          // Drop transient messages, but never the one we just finalized.
+          for (var rmi = this.messages.length - 1; rmi >= 0; rmi--) {
+            var rm = this.messages[rmi];
+            if (keep && rm.id === keep.id) continue;
+            if (rm.thinking || rm.streaming) this.messages.splice(rmi, 1);
+          }
+          if (keep) {
+            // Splice-in-place so Alpine re-evaluates the bindings while
+            // keeping the same keyed DOM node (and its audio element).
+            var keepIdx = this.messages.indexOf(keep);
+            if (keepIdx !== -1) this.messages.splice(keepIdx, 1, keep);
+          } else {
+            this.messages.push({ id: ++msgId, role: 'agent', text: finalText, meta: meta, tools: streamedTools, ts: Date.now() });
+          }
           this.sending = false;
           this.tokenCount = 0;
           this.scrollToBottom();
@@ -1044,7 +1074,31 @@ function chatPage() {
         case 'silent_complete':
           // Agent intentionally chose not to reply (NO_REPLY)
           this._clearTypingTimeout();
-          this.messages = this.messages.filter(function(m) { return !m.thinking && !m.streaming; });
+          // Preserve the streaming message only if it holds tool cards. This
+          // keeps a TTS <audio> element (and its playback) alive while still
+          // suppressing an empty chat bubble.
+          var silentKeep = null;
+          this.messages.forEach(function(m) {
+            if (m.streaming && m.role === 'agent') silentKeep = m;
+          });
+          if (!silentKeep || !silentKeep.tools || !silentKeep.tools.length) {
+            silentKeep = null;
+          }
+          if (silentKeep) {
+            silentKeep.text = '';
+            silentKeep.thinking = false;
+            silentKeep.streaming = false;
+            silentKeep.ts = Date.now();
+          }
+          for (var smi = this.messages.length - 1; smi >= 0; smi--) {
+            var sm = this.messages[smi];
+            if (silentKeep && sm.id === silentKeep.id) continue;
+            if (sm.thinking || sm.streaming) this.messages.splice(smi, 1);
+          }
+          if (silentKeep) {
+            var silentIdx = this.messages.indexOf(silentKeep);
+            if (silentIdx !== -1) this.messages.splice(silentIdx, 1, silentKeep);
+          }
           this.sending = false;
           this.tokenCount = 0;
           // No message bubble added — the agent was silent
