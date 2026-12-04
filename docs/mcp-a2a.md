@@ -348,11 +348,13 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/user/projects"]
 ```
 
 > **Prefer built-in file tools for agent and shared files.** The built-in
-> `file_read`, `file_write`, `file_list`, `file_search`, `create_directory`, and
-> `apply_patch` tools cover the per-agent workspace (`workspace:` or a bare
-> relative path), the shared workspace (`shared:`), and private state
-> (`state:`). Use an MCP filesystem server only for external directories
-> outside those roots. See [Shared Workspace](configuration.md#shared-workspace).
+> `file_read`, `file_write`, `file_edit`, `file_list`, `file_search`,
+> `file_delete`, `file_move`, `file_copy`, and `create_directory` tools cover
+> the per-agent workspace (`workspace:` or a bare relative path), the shared
+> workspace (`shared:`), and private state (`state:`). Use an MCP filesystem
+> server only for external directories outside those roots. See
+> [Shared Workspace](configuration.md#shared-workspace) and
+> [Filesystem Safety](configuration.md#filesystem-safety).
 
 #### PostgreSQL Server
 

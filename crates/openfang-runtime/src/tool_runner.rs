@@ -211,7 +211,10 @@ pub async fn execute_tool(
         "create_directory" => {
             tool_create_directory(input, workspace_root, shared_root, state_dir).await
         }
-        "apply_patch" => tool_apply_patch(input, workspace_root, shared_root, state_dir).await,
+        "file_edit" => tool_file_edit(input, workspace_root, shared_root, state_dir).await,
+        "file_delete" => tool_file_delete(input, workspace_root, shared_root, state_dir).await,
+        "file_move" => tool_file_move(input, workspace_root, shared_root, state_dir).await,
+        "file_copy" => tool_file_copy(input, workspace_root, shared_root, state_dir).await,
 
         // Web tools (upgraded: multi-provider search, SSRF-protected fetch)
         "web_fetch" => {
@@ -590,7 +593,7 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "file_write".to_string(),
-            description: "Create or overwrite a text file. Bare paths and `workspace:` paths resolve inside the agent workspace. Use `shared:` for the shared team workspace and `state:` for private agent state. Prefer this over MCP filesystem tools for those locations.".to_string(),
+            description: "Create or overwrite a text file. If the file already exists, a copy is saved under `.backups/` first. Bare paths and `workspace:` paths resolve inside the agent workspace. Use `shared:` for the shared team workspace and `state:` for private agent state.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -639,17 +642,55 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
-            name: "apply_patch".to_string(),
-            description: "Apply a multi-hunk diff patch to add, update, move, or delete files. Paths inside the patch support `workspace:`, `shared:`, and `state:` prefixes. Use this for targeted edits instead of full file overwrites.".to_string(),
+            name: "file_edit".to_string(),
+            description: "Replace exact text in an existing UTF-8 file. Fails if `old_string` is missing or occurs more than once unless `replace_all` is true. Backs up the original before writing. Use file_write to create a new file.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "patch": {
-                        "type": "string",
-                        "description": "The patch in *** Begin Patch / *** End Patch format. Use *** Add File:, *** Update File:, *** Delete File: markers. Hunks use @@ headers with space (context), - (remove), + (add) prefixed lines."
-                    }
+                    "path": { "type": "string", "description": "File to edit. Supports `workspace:`, `shared:`, `state:`, or a bare workspace-relative path." },
+                    "old_string": { "type": "string", "description": "Exact text to find. Must be unique unless replace_all is true." },
+                    "new_string": { "type": "string", "description": "Replacement text." },
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence. Default: false." }
                 },
-                "required": ["patch"]
+                "required": ["path", "old_string", "new_string"]
+            }),
+        },
+        ToolDefinition {
+            name: "file_delete".to_string(),
+            description: "Delete a file. By default the file is moved to `.trash/<timestamp>/...` so it can be restored; set `permanent: true` to unlink it. Files only. This tool requires human approval.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File to delete. Supports `workspace:`, `shared:`, `state:`, or a bare workspace-relative path." },
+                    "permanent": { "type": "boolean", "description": "Permanently unlink instead of moving to .trash. Default: false." }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDefinition {
+            name: "file_move".to_string(),
+            description: "Move or rename a file. Fails if the destination exists unless `overwrite: true`; overwritten destinations are backed up. Files only. This tool requires human approval.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Existing file to move." },
+                    "destination": { "type": "string", "description": "New path. Parent directories are created." },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing destination after backing it up. Default: false." }
+                },
+                "required": ["source", "destination"]
+            }),
+        },
+        ToolDefinition {
+            name: "file_copy".to_string(),
+            description: "Copy a file. Fails if the destination exists unless `overwrite: true`; overwritten destinations are backed up. Files only.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Existing file to copy." },
+                    "destination": { "type": "string", "description": "New path. Parent directories are created." },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing destination after backing it up. Default: false." }
+                },
+                "required": ["source", "destination"]
             }),
         },
         // --- Web tools ---
@@ -1476,10 +1517,14 @@ async fn tool_file_write(
     state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
-    let resolved = resolve_file_path(raw_path, workspace_root, shared_root, state_dir)?;
+    let candidate = raw_path_candidate(raw_path, workspace_root, shared_root, state_dir)?;
+    reject_symlink(&candidate, "overwrite").await?;
+    let (resolved, root) =
+        resolve_file_path_with_root(raw_path, workspace_root, shared_root, state_dir)?;
     let content = input["content"]
         .as_str()
         .ok_or("Missing 'content' parameter")?;
+    let backup = backup_file(&resolved, &root).await?;
     if let Some(parent) = resolved.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -1488,11 +1533,18 @@ async fn tool_file_write(
     tokio::fs::write(&resolved, content)
         .await
         .map_err(|e| format!("Failed to write file: {e}"))?;
-    Ok(format!(
+    let mut message = format!(
         "Successfully wrote {} bytes to {}",
         content.len(),
         resolved.display()
-    ))
+    );
+    if let Some(backup) = backup {
+        message.push_str(&format!(
+            " (backup: {})",
+            display_path(&backup, workspace_root, shared_root, state_dir)
+        ));
+    }
+    Ok(message)
 }
 
 /// Resolve a directory path for creation. Unlike `resolve_file_path`, this walks
@@ -1667,29 +1719,428 @@ async fn tool_file_search(
     crate::file_search::search(&resolved, params).await
 }
 
-// ---------------------------------------------------------------------------
-// Patch tool
-// ---------------------------------------------------------------------------
+/// Resolve a path and identify the logical root that contains it.
+fn resolve_file_path_with_root(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), String> {
+    if let Some(root) = workspace_root {
+        let (inner, resolved_root, kind) =
+            crate::workspace_sandbox::resolve_prefix_root(raw_path, root, shared_root, state_dir)?;
+        let secondary_shared = if kind == crate::workspace_sandbox::PathRoot::Workspace {
+            shared_root
+        } else {
+            None
+        };
+        let resolved = crate::workspace_sandbox::resolve_sandbox_path(
+            &inner,
+            &resolved_root,
+            secondary_shared,
+        )?;
+        let containing = containing_root(&resolved, Some(root), shared_root, state_dir);
+        Ok((resolved, containing))
+    } else {
+        let stripped = strip_known_path_prefix(raw_path);
+        let _ = validate_path(stripped)?;
+        let resolved = PathBuf::from(stripped);
+        let containing = resolved
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok((resolved, containing))
+    }
+}
 
-async fn tool_apply_patch(
+/// Build the pre-canonical candidate path so callers can reject symlinks
+/// before the sandbox canonicalizes them to their targets.
+fn raw_path_candidate(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let Some(workspace) = workspace_root else {
+        let stripped = strip_known_path_prefix(raw_path);
+        let _ = validate_path(stripped)?;
+        return Ok(PathBuf::from(stripped));
+    };
+
+    let _ = validate_path(raw_path)?;
+    let (inner, root, _) =
+        crate::workspace_sandbox::resolve_prefix_root(raw_path, workspace, shared_root, state_dir)?;
+    let path = Path::new(&inner);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    })
+}
+
+async fn reject_symlink(candidate: &Path, action: &str) -> Result<(), String> {
+    match tokio::fs::symlink_metadata(candidate).await {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "Refusing to {action} a symlink: {}",
+            candidate.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Pick the most specific configured root that contains `resolved`.
+fn containing_root(
+    resolved: &Path,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> PathBuf {
+    let candidates = [workspace_root, shared_root, state_dir];
+    let mut best: Option<(usize, PathBuf)> = None;
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(canon) = candidate.canonicalize() else {
+            continue;
+        };
+        if resolved.starts_with(&canon) {
+            let depth = canon.components().count();
+            if best
+                .as_ref()
+                .is_none_or(|(best_depth, _)| depth > *best_depth)
+            {
+                best = Some((depth, candidate.to_path_buf()));
+            }
+        }
+    }
+    best.map(|(_, path)| path).unwrap_or_else(|| {
+        workspace_root
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    })
+}
+
+fn backup_timestamp() -> String {
+    chrono::Utc::now().format("%Y%m%d-%H%M%S-%f").to_string()
+}
+
+fn relative_to_root(path: &Path, root: &Path) -> PathBuf {
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    path.strip_prefix(&canon_root)
+        .or_else(|_| path.strip_prefix(root))
+        .unwrap_or(path)
+        .to_path_buf()
+}
+
+fn is_internal_dir(rel: &Path) -> bool {
+    rel.components().any(|component| {
+        let name = component.as_os_str();
+        name == ".backups" || name == ".trash"
+    })
+}
+
+/// Copy an existing regular file into `.backups/<timestamp>/<relative-path>`.
+async fn backup_file(path: &Path, root: &Path) -> Result<Option<PathBuf>, String> {
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+
+    let rel = relative_to_root(path, root);
+    if is_internal_dir(&rel) {
+        return Ok(None);
+    }
+
+    let dest = root.join(".backups").join(backup_timestamp()).join(&rel);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Failed to create backup directory: {e}"))?;
+    }
+    tokio::fs::copy(path, &dest)
+        .await
+        .map_err(|e| format!("Failed to back up {}: {e}", path.display()))?;
+    Ok(Some(dest))
+}
+
+/// Move a file into `.trash/<timestamp>/<relative-path>`.
+async fn move_to_trash(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let rel = relative_to_root(path, root);
+    if is_internal_dir(&rel) {
+        return Err(
+            "File is already inside .trash or .backups; use permanent: true to purge it"
+                .to_string(),
+        );
+    }
+
+    let dest = root.join(".trash").join(backup_timestamp()).join(&rel);
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Failed to create trash directory: {e}"))?;
+    }
+    // Copy then remove so this also works across filesystems and leaves the
+    // original intact if the copy fails.
+    tokio::fs::copy(path, &dest)
+        .await
+        .map_err(|e| format!("Failed to move file to trash: {e}"))?;
+    tokio::fs::remove_file(path)
+        .await
+        .map_err(|e| format!("Copied file to trash but failed to remove original: {e}"))?;
+    Ok(dest)
+}
+
+fn display_path(
+    path: &Path,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> String {
+    let prefix = search_display_prefix("", path, workspace_root, shared_root, state_dir);
+    let root = containing_root(path, workspace_root, shared_root, state_dir);
+    let rel = relative_to_root(path, &root);
+    format!("{}{}", prefix, rel.to_string_lossy().replace('\\', "/"))
+}
+
+async fn tool_file_edit(
     input: &serde_json::Value,
     workspace_root: Option<&Path>,
     shared_root: Option<&Path>,
     state_dir: Option<&Path>,
 ) -> Result<String, String> {
-    let patch_str = input["patch"].as_str().ok_or("Missing 'patch' parameter")?;
-    let root = workspace_root.ok_or("apply_patch requires a workspace root")?;
-    let ops = crate::apply_patch::parse_patch(patch_str)?;
-    let result = crate::apply_patch::apply_patch(&ops, root, shared_root, state_dir).await;
-    if result.is_ok() {
-        Ok(result.summary())
+    let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
+    let old_string = input["old_string"]
+        .as_str()
+        .ok_or("Missing 'old_string' parameter")?;
+    let new_string = input["new_string"]
+        .as_str()
+        .ok_or("Missing 'new_string' parameter")?;
+    if old_string.is_empty() {
+        return Err("'old_string' must not be empty".to_string());
+    }
+    let replace_all = input["replace_all"].as_bool().unwrap_or(false);
+
+    let candidate = raw_path_candidate(raw_path, workspace_root, shared_root, state_dir)?;
+    reject_symlink(&candidate, "edit").await?;
+    let (resolved, root) =
+        resolve_file_path_with_root(raw_path, workspace_root, shared_root, state_dir)?;
+    let content = tokio::fs::read_to_string(&resolved)
+        .await
+        .map_err(|e| format!("Failed to read {}: {e}", resolved.display()))?;
+
+    let occurrences = content.matches(old_string).count();
+    if occurrences == 0 {
+        return Err(format!("old_string not found in {raw_path}"));
+    }
+    if occurrences > 1 && !replace_all {
+        return Err(format!(
+            "old_string occurs {occurrences} times in {raw_path}; provide more context or set replace_all=true"
+        ));
+    }
+
+    let updated = if replace_all {
+        content.replace(old_string, new_string)
     } else {
-        Err(format!(
-            "Patch partially applied: {}. Errors: {}",
-            result.summary(),
-            result.errors.join("; ")
+        content.replacen(old_string, new_string, 1)
+    };
+    let backup = backup_file(&resolved, &root).await?;
+    tokio::fs::write(&resolved, updated)
+        .await
+        .map_err(|e| format!("Failed to write {}: {e}", resolved.display()))?;
+
+    let replacements = if replace_all { occurrences } else { 1 };
+    let plural = if replacements == 1 { "" } else { "s" };
+    let mut message = format!("Updated {raw_path} ({replacements} replacement{plural}).");
+    if let Some(backup) = backup {
+        message.push_str(&format!(
+            " Backup: {}.",
+            display_path(&backup, workspace_root, shared_root, state_dir)
+        ));
+    }
+    Ok(message)
+}
+
+async fn tool_file_delete(
+    input: &serde_json::Value,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<String, String> {
+    let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
+    let permanent = input["permanent"].as_bool().unwrap_or(false);
+
+    let candidate = raw_path_candidate(raw_path, workspace_root, shared_root, state_dir)?;
+    reject_symlink(&candidate, "delete").await?;
+    let (resolved, root) =
+        resolve_file_path_with_root(raw_path, workspace_root, shared_root, state_dir)?;
+
+    let meta = tokio::fs::symlink_metadata(&resolved)
+        .await
+        .map_err(|e| format!("Failed to inspect {}: {e}", resolved.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err("Refusing to delete a symlink; delete the target explicitly".to_string());
+    }
+    if !meta.is_file() {
+        return Err(
+            "file_delete only deletes regular files; directories are not supported".to_string(),
+        );
+    }
+
+    if permanent {
+        tokio::fs::remove_file(&resolved)
+            .await
+            .map_err(|e| format!("Failed to delete {}: {e}", resolved.display()))?;
+        Ok(format!(
+            "Permanently deleted {}.",
+            display_path(&resolved, workspace_root, shared_root, state_dir)
+        ))
+    } else {
+        let trash = move_to_trash(&resolved, &root).await?;
+        Ok(format!(
+            "Moved {} to trash: {}.",
+            display_path(&resolved, workspace_root, shared_root, state_dir),
+            display_path(&trash, workspace_root, shared_root, state_dir)
         ))
     }
+}
+
+async fn tool_file_move(
+    input: &serde_json::Value,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<String, String> {
+    let source_raw = input["source"]
+        .as_str()
+        .ok_or("Missing 'source' parameter")?;
+    let dest_raw = input["destination"]
+        .as_str()
+        .ok_or("Missing 'destination' parameter")?;
+    let overwrite = input["overwrite"].as_bool().unwrap_or(false);
+
+    let source_candidate = raw_path_candidate(source_raw, workspace_root, shared_root, state_dir)?;
+    reject_symlink(&source_candidate, "move").await?;
+    let dest_candidate = raw_path_candidate(dest_raw, workspace_root, shared_root, state_dir)?;
+    reject_symlink(&dest_candidate, "overwrite").await?;
+
+    let (source, _source_root) =
+        resolve_file_path_with_root(source_raw, workspace_root, shared_root, state_dir)?;
+    let (destination, dest_root) =
+        resolve_file_path_with_root(dest_raw, workspace_root, shared_root, state_dir)?;
+
+    let meta = tokio::fs::symlink_metadata(&source)
+        .await
+        .map_err(|e| format!("Failed to inspect {}: {e}", source.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("file_move only moves regular files".to_string());
+    }
+    if source == destination {
+        return Ok(format!("{source_raw} and {dest_raw} are the same path"));
+    }
+
+    if tokio::fs::metadata(&destination).await.is_ok() {
+        if !overwrite {
+            return Err(format!(
+                "Destination {dest_raw} already exists; set overwrite=true to replace it"
+            ));
+        }
+        let dest_meta = tokio::fs::metadata(&destination)
+            .await
+            .map_err(|e| format!("Failed to inspect {}: {e}", destination.display()))?;
+        if !dest_meta.is_file() {
+            return Err("Destination is not a regular file".to_string());
+        }
+        backup_file(&destination, &dest_root).await?;
+    }
+
+    if let Some(parent) = destination.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Failed to create destination directory: {e}"))?;
+    }
+
+    if tokio::fs::rename(&source, &destination).await.is_err() {
+        tokio::fs::copy(&source, &destination)
+            .await
+            .map_err(|e| format!("Failed to move {}: {e}", source.display()))?;
+        tokio::fs::remove_file(&source)
+            .await
+            .map_err(|e| format!("Copied file but failed to remove source: {e}"))?;
+    }
+
+    Ok(format!(
+        "Moved {} to {}.",
+        display_path(&source, workspace_root, shared_root, state_dir),
+        display_path(&destination, workspace_root, shared_root, state_dir)
+    ))
+}
+
+async fn tool_file_copy(
+    input: &serde_json::Value,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<String, String> {
+    let source_raw = input["source"]
+        .as_str()
+        .ok_or("Missing 'source' parameter")?;
+    let dest_raw = input["destination"]
+        .as_str()
+        .ok_or("Missing 'destination' parameter")?;
+    let overwrite = input["overwrite"].as_bool().unwrap_or(false);
+
+    let source_candidate = raw_path_candidate(source_raw, workspace_root, shared_root, state_dir)?;
+    reject_symlink(&source_candidate, "copy").await?;
+    let dest_candidate = raw_path_candidate(dest_raw, workspace_root, shared_root, state_dir)?;
+    reject_symlink(&dest_candidate, "overwrite").await?;
+
+    let (source, _source_root) =
+        resolve_file_path_with_root(source_raw, workspace_root, shared_root, state_dir)?;
+    let (destination, dest_root) =
+        resolve_file_path_with_root(dest_raw, workspace_root, shared_root, state_dir)?;
+
+    let meta = tokio::fs::symlink_metadata(&source)
+        .await
+        .map_err(|e| format!("Failed to inspect {}: {e}", source.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("file_copy only copies regular files".to_string());
+    }
+    if source == destination {
+        return Err("Source and destination are the same path".to_string());
+    }
+
+    if tokio::fs::metadata(&destination).await.is_ok() {
+        if !overwrite {
+            return Err(format!(
+                "Destination {dest_raw} already exists; set overwrite=true to replace it"
+            ));
+        }
+        let dest_meta = tokio::fs::metadata(&destination)
+            .await
+            .map_err(|e| format!("Failed to inspect {}: {e}", destination.display()))?;
+        if !dest_meta.is_file() {
+            return Err("Destination is not a regular file".to_string());
+        }
+        backup_file(&destination, &dest_root).await?;
+    }
+
+    if let Some(parent) = destination.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Failed to create destination directory: {e}"))?;
+    }
+
+    let bytes = tokio::fs::copy(&source, &destination)
+        .await
+        .map_err(|e| format!("Failed to copy {}: {e}", source.display()))?;
+
+    Ok(format!(
+        "Copied {} to {} ({bytes} bytes).",
+        display_path(&source, workspace_root, shared_root, state_dir),
+        display_path(&destination, workspace_root, shared_root, state_dir)
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3971,6 +4422,15 @@ mod tests {
         .await
     }
 
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        walkdir::WalkDir::new(dir)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.path().to_path_buf())
+            .collect()
+    }
+
     #[test]
     fn test_builtin_tool_definitions() {
         let tools = builtin_tool_definitions();
@@ -3983,8 +4443,12 @@ mod tests {
         // Original 12
         assert!(names.contains(&"file_read"));
         assert!(names.contains(&"file_write"));
+        assert!(names.contains(&"file_edit"));
         assert!(names.contains(&"file_list"));
         assert!(names.contains(&"file_search"));
+        assert!(names.contains(&"file_delete"));
+        assert!(names.contains(&"file_move"));
+        assert!(names.contains(&"file_copy"));
         assert!(names.contains(&"create_directory"));
         assert!(names.contains(&"shell_exec"));
         assert!(names.contains(&"agent_send"));
@@ -4430,26 +4894,291 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_apply_patch_shared_workspace() {
+    async fn test_file_edit_replaces_text_and_backs_up() {
         let workspace = tempfile::TempDir::new().unwrap();
         let shared = tempfile::TempDir::new().unwrap();
         let state = tempfile::TempDir::new().unwrap();
 
-        let result = run_tool_with_roots(
-            "apply_patch",
+        let write = run_tool_with_roots(
+            "file_write",
+            serde_json::json!({"path": "shared:notes/edit.md", "content": "alpha beta alpha"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!write.is_error, "write failed: {}", write.content);
+
+        let edit = run_tool_with_roots(
+            "file_edit",
             serde_json::json!({
-                "patch": "*** Begin Patch\n*** Add File: shared:notes/hello.md\n+hello\n*** End Patch"
+                "path": "shared:notes/edit.md",
+                "old_string": "beta",
+                "new_string": "gamma"
             }),
             workspace.path(),
             Some(shared.path()),
             Some(state.path()),
         )
         .await;
-        assert!(!result.is_error, "patch failed: {}", result.content);
+        assert!(!edit.is_error, "edit failed: {}", edit.content);
         assert_eq!(
-            std::fs::read_to_string(shared.path().join("notes/hello.md")).unwrap(),
-            "hello"
+            std::fs::read_to_string(shared.path().join("notes/edit.md")).unwrap(),
+            "alpha gamma alpha"
         );
+        assert!(
+            !files_under(&shared.path().join(".backups")).is_empty(),
+            "expected a backup under .backups"
+        );
+
+        let ambiguous = run_tool_with_roots(
+            "file_edit",
+            serde_json::json!({
+                "path": "shared:notes/edit.md",
+                "old_string": "alpha",
+                "new_string": "omega"
+            }),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(ambiguous.is_error, "ambiguous edit should fail");
+
+        let replace_all = run_tool_with_roots(
+            "file_edit",
+            serde_json::json!({
+                "path": "shared:notes/edit.md",
+                "old_string": "alpha",
+                "new_string": "omega",
+                "replace_all": true
+            }),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(
+            !replace_all.is_error,
+            "replace_all failed: {}",
+            replace_all.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.path().join("notes/edit.md")).unwrap(),
+            "omega gamma omega"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_delete_soft_and_permanent() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+
+        let write = run_tool_with_roots(
+            "file_write",
+            serde_json::json!({"path": "shared:notes/delete-me.md", "content": "keep me"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!write.is_error, "write failed: {}", write.content);
+
+        let soft = run_tool_with_roots(
+            "file_delete",
+            serde_json::json!({"path": "shared:notes/delete-me.md"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!soft.is_error, "soft delete failed: {}", soft.content);
+        assert!(!shared.path().join("notes/delete-me.md").exists());
+        let trashed = files_under(&shared.path().join(".trash"));
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(std::fs::read_to_string(&trashed[0]).unwrap(), "keep me");
+
+        let write_again = run_tool_with_roots(
+            "file_write",
+            serde_json::json!({"path": "shared:notes/delete-me.md", "content": "gone"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!write_again.is_error);
+
+        let permanent = run_tool_with_roots(
+            "file_delete",
+            serde_json::json!({"path": "shared:notes/delete-me.md", "permanent": true}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(
+            !permanent.is_error,
+            "permanent delete failed: {}",
+            permanent.content
+        );
+        assert!(!shared.path().join("notes/delete-me.md").exists());
+    }
+
+    #[tokio::test]
+    async fn test_file_delete_rejects_directory() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(shared.path().join("notes")).unwrap();
+
+        let result = run_tool_with_roots(
+            "file_delete",
+            serde_json::json!({"path": "shared:notes"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(result.is_error);
+        assert!(result.content.contains("directories are not supported"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_file_tools_reject_symlinks() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+
+        std::fs::write(shared.path().join("target.txt"), "target").unwrap();
+        std::os::unix::fs::symlink(
+            shared.path().join("target.txt"),
+            shared.path().join("link.txt"),
+        )
+        .unwrap();
+
+        let delete = run_tool_with_roots(
+            "file_delete",
+            serde_json::json!({"path": "shared:link.txt"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(delete.is_error);
+        assert!(delete.content.contains("symlink"));
+        assert!(shared.path().join("target.txt").exists());
+
+        let copy = run_tool_with_roots(
+            "file_copy",
+            serde_json::json!({"source": "shared:link.txt", "destination": "shared:copy.txt"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(copy.is_error);
+        assert!(copy.content.contains("symlink"));
+    }
+
+    #[tokio::test]
+    async fn test_file_move_and_copy() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        std::fs::write(shared.path().join("source.txt"), "payload").unwrap();
+
+        let copy = run_tool_with_roots(
+            "file_copy",
+            serde_json::json!({"source": "shared:source.txt", "destination": "shared:copy.txt"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!copy.is_error, "copy failed: {}", copy.content);
+        assert_eq!(
+            std::fs::read_to_string(shared.path().join("copy.txt")).unwrap(),
+            "payload"
+        );
+
+        let copy_again = run_tool_with_roots(
+            "file_copy",
+            serde_json::json!({"source": "shared:source.txt", "destination": "shared:copy.txt"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(copy_again.is_error, "copy over existing file should fail");
+
+        let copy_overwrite = run_tool_with_roots(
+            "file_copy",
+            serde_json::json!({
+                "source": "shared:source.txt",
+                "destination": "shared:copy.txt",
+                "overwrite": true
+            }),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(
+            !copy_overwrite.is_error,
+            "overwrite copy failed: {}",
+            copy_overwrite.content
+        );
+        assert!(
+            !files_under(&shared.path().join(".backups")).is_empty(),
+            "expected overwritten destination to be backed up"
+        );
+
+        let moved = run_tool_with_roots(
+            "file_move",
+            serde_json::json!({"source": "shared:source.txt", "destination": "shared:moved/renamed.txt"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!moved.is_error, "move failed: {}", moved.content);
+        assert!(!shared.path().join("source.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(shared.path().join("moved/renamed.txt")).unwrap(),
+            "payload"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_write_overwrite_creates_backup() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+
+        let first = run_tool_with_roots(
+            "file_write",
+            serde_json::json!({"path": "shared:notes/backup.md", "content": "old"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!first.is_error);
+
+        let second = run_tool_with_roots(
+            "file_write",
+            serde_json::json!({"path": "shared:notes/backup.md", "content": "new"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!second.is_error, "overwrite failed: {}", second.content);
+        let backups = files_under(&shared.path().join(".backups"));
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), "old");
     }
 
     #[tokio::test]

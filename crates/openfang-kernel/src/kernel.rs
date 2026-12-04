@@ -371,7 +371,9 @@ fn generate_identity_files(workspace: &Path, manifest: &AgentManifest) {
          ## Tool Usage Protocols\n\
          - Use built-in file tools for your workspace (`workspace:` or a bare relative path) and the shared workspace (`shared:`).\n\
          - Use MCP filesystem tools only for external directories outside those roots.\n\
-         - file_read BEFORE file_write \u{2014} always understand what exists.\n\
+         - file_read BEFORE file_edit or file_write \u{2014} always understand what exists.\n\
+         - Prefer file_edit for targeted changes; use file_write only for new files or full replacements.\n\
+         - file_delete uses `.trash/` by default and requires approval; prefer it over shell deletion.\n\
          - web_search for current info, web_fetch for specific URLs.\n\
          - browser_* for interactive sites that need clicks/forms.\n\
          - shell_exec: explain destructive commands before running.\n\n\
@@ -2260,6 +2262,8 @@ impl OpenFangKernel {
                     .effective_shared_workspace()
                     .map(|p| p.display().to_string()),
                 state_dir_path: manifest.state_dir.as_ref().map(|p| p.display().to_string()),
+                allow_file_delete: self.config.filesystem.allow_delete,
+                allow_file_move: self.config.filesystem.allow_move,
                 soul_md: manifest
                     .state_dir
                     .as_ref()
@@ -2849,6 +2853,8 @@ impl OpenFangKernel {
                     .effective_shared_workspace()
                     .map(|p| p.display().to_string()),
                 state_dir_path: manifest.state_dir.as_ref().map(|p| p.display().to_string()),
+                allow_file_delete: self.config.filesystem.allow_delete,
+                allow_file_move: self.config.filesystem.allow_move,
                 soul_md: manifest
                     .state_dir
                     .as_ref()
@@ -6222,6 +6228,16 @@ impl OpenFangKernel {
                 .collect()
         };
 
+        // Apply filesystem safety policy. When disabled, destructive tools are
+        // omitted from the agent's tool list entirely.
+        let all_builtins: Vec<ToolDefinition> = all_builtins
+            .into_iter()
+            .filter(|t| {
+                (self.config.filesystem.allow_delete || t.name != "file_delete")
+                    && (self.config.filesystem.allow_move || t.name != "file_move")
+            })
+            .collect();
+
         // Look up agent entry for profile, skill/MCP allowlists, and declared tools
         let entry = self.registry.get(agent_id);
         let (skill_allowlist, mcp_allowlist, tool_profile) = entry
@@ -6559,16 +6575,17 @@ impl OpenFangKernel {
             if let Some(shared) = self.config.effective_shared_workspace() {
                 summary.push_str(&format!(
                     "IMPORTANT: Your workspace and the shared workspace ({}) are accessed with the \
-                     built-in file_read/file_write/file_list/file_search tools. Use `workspace:` or \
-                     a bare relative path for your workspace and `shared:` for the shared workspace. \
-                     Do not use MCP filesystem tools for those roots. Use MCP filesystem tools only \
-                     for external directories outside both roots that the MCP server was granted.",
+                     built-in file_read/file_write/file_edit/file_list/file_search tools. Use \
+                     `workspace:` or a bare relative path for your workspace and `shared:` for the \
+                     shared workspace. Do not use MCP filesystem tools for those roots. Use MCP \
+                     filesystem tools only for external directories outside both roots that the MCP \
+                     server was granted.",
                     shared.display()
                 ));
             } else {
                 summary.push_str(
                     "IMPORTANT: Your workspace is accessed with the built-in \
-                     file_read/file_write/file_list/file_search tools. Use those first. \
+                     file_read/file_write/file_edit/file_list/file_search tools. Use those first. \
                      Use MCP filesystem tools only for paths OUTSIDE your workspace that the \
                      MCP server was explicitly granted.",
                 );

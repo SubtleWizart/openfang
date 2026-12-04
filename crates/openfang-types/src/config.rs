@@ -950,6 +950,27 @@ pub enum ExecSecurityMode {
     Full,
 }
 
+/// Filesystem tool safety policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FilesystemConfig {
+    /// Allow the `file_delete` tool. When false, the tool is omitted from the
+    /// agent tool list entirely. Default: true (approval still applies).
+    pub allow_delete: bool,
+    /// Allow the `file_move` tool. When false, the tool is omitted from the
+    /// agent tool list entirely. Default: true (approval still applies).
+    pub allow_move: bool,
+}
+
+impl Default for FilesystemConfig {
+    fn default() -> Self {
+        Self {
+            allow_delete: true,
+            allow_move: true,
+        }
+    }
+}
+
 /// Shell/exec security policy.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -1208,6 +1229,9 @@ pub struct KernelConfig {
     /// Example: `"~/.openfang/workspaces/shared"`.
     #[serde(default)]
     pub shared_workspace: Option<PathBuf>,
+    /// Filesystem tool safety policy.
+    #[serde(default)]
+    pub filesystem: FilesystemConfig,
     /// Media understanding configuration.
     #[serde(default)]
     pub media: crate::media::MediaConfig,
@@ -1521,6 +1545,7 @@ impl Default for KernelConfig {
             vault: VaultConfig::default(),
             workspaces_dir: None,
             shared_workspace: None,
+            filesystem: FilesystemConfig::default(),
             media: crate::media::MediaConfig::default(),
             links: crate::media::LinkConfig::default(),
             reload: ReloadConfig::default(),
@@ -1626,6 +1651,13 @@ impl std::fmt::Debug for KernelConfig {
             .field("vault", &format!("enabled={}", self.vault.enabled))
             .field("workspaces_dir", &self.workspaces_dir)
             .field("shared_workspace", &self.shared_workspace)
+            .field(
+                "filesystem",
+                &format!(
+                    "allow_delete={} allow_move={}",
+                    self.filesystem.allow_delete, self.filesystem.allow_move
+                ),
+            )
             .field(
                 "media",
                 &format!(
@@ -3962,6 +3994,13 @@ mod tests {
         let resolved = config.effective_shared_workspace().unwrap();
         assert!(!resolved.to_string_lossy().starts_with('~'));
         assert!(resolved.ends_with("openfang-shared-test"));
+    }
+
+    #[test]
+    fn test_filesystem_defaults() {
+        let config = KernelConfig::default();
+        assert!(config.filesystem.allow_delete);
+        assert!(config.filesystem.allow_move);
     }
 
     #[test]
