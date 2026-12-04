@@ -646,21 +646,28 @@
                               <span class="tool-expand-chevron" :style="tool.expanded ? 'transform:rotate(90deg)' : ''" style="transition:transform 0.15s">&#9654;</span>
                             </div>
                             <!-- Render generated images above the raw result -->
-                            <div x-show="tool._imageUrls && tool._imageUrls.length" style="padding:8px 12px;display:flex;flex-wrap:wrap;gap:8px">
-                              <template x-for="iurl in (tool._imageUrls || [])" :key="iurl">
-                                <a :href="iurl" target="_blank" style="display:block">
-                                  <img :src="iurl" alt="Generated image" style="max-width:320px;max-height:320px;border-radius:8px;border:1px solid var(--border);cursor:pointer" loading="lazy">
-                                </a>
-                              </template>
-                            </div>
-                            <!-- Audio player for TTS results -->
-                            <div x-show="tool._audioFile" style="padding:8px 12px">
-                              <div class="audio-player">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-                                <span class="text-xs" x-text="'Audio: ' + tool._audioFile.split('/').pop()"></span>
-                                <span class="text-xs text-dim" x-show="tool._audioDuration" x-text="'~' + Math.round((tool._audioDuration || 0) / 1000) + 's'"></span>
+                            <template x-if="tool._imageUrls && tool._imageUrls.length">
+                              <div style="padding:8px 12px;display:flex;flex-wrap:wrap;gap:8px">
+                                <template x-for="iurl in (tool._imageUrls || [])" :key="iurl">
+                                  <a :href="iurl" target="_blank" style="display:block">
+                                    <img :src="iurl" alt="Generated image" style="max-width:320px;max-height:320px;border-radius:8px;border:1px solid var(--border);cursor:pointer" loading="lazy">
+                                  </a>
+                                </template>
                               </div>
-                            </div>
+                            </template>
+                            <!-- Audio player for TTS results -->
+                            <template x-if="tool._audioUrl">
+                              <div style="padding:8px 12px">
+                                <div class="audio-player" style="flex-direction:column;align-items:stretch;gap:6px">
+                                  <div style="display:flex;align-items:center;gap:6px">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                                    <span class="text-xs" x-text="'Audio: ' + decodeURIComponent(tool._audioUrl.split('/').pop())"></span>
+                                    <span class="text-xs text-dim" x-show="tool._audioDuration" x-text="'~' + Math.round((tool._audioDuration || 0) / 1000) + 's'"></span>
+                                  </div>
+                                  <audio controls :autoplay="tool._audioAutoplay === true" @play="tool._audioAutoplay = false" preload="metadata" :src="tool._audioUrl" style="width:100%;max-width:360px"></audio>
+                                </div>
+                              </div>
+                            </template>
                             <div class="tool-card-body" x-show="tool.expanded" x-transition:enter="transition ease-out duration-150" x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100">
                               <div x-show="tool.input" style="margin-bottom:6px">
                                 <div class="tool-section-label">Input</div>

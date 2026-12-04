@@ -148,6 +148,10 @@ async fn start_test_server_with_provider(
             "/api/cron/jobs/{id}",
             axum::routing::delete(routes::delete_cron_job).put(routes::update_cron_job),
         )
+        .route(
+            "/api/agents/{id}/output/{filename}",
+            axum::routing::get(routes::serve_agent_output),
+        )
         .layer(axum::middleware::from_fn(middleware::request_logging))
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
@@ -1830,6 +1834,69 @@ async fn test_cron_create_honors_disabled_flag() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
+
+/// Generated TTS output is served only from the agent's workspace `output/`
+/// directory, only for audio extensions.
+#[tokio::test]
+async fn test_serve_agent_output() {
+    let server = start_test_server().await;
+    let client = reqwest::Client::new();
+    let agent_id = spawn_test_agent(&server).await;
+    let aid: openfang_types::agent::AgentId = agent_id.parse().unwrap();
+
+    let workspace = server._tmp.path().join("tts-workspace");
+    let output_dir = workspace.join("output");
+    tokio::fs::create_dir_all(&output_dir).await.unwrap();
+    tokio::fs::write(output_dir.join("tts_test.mp3"), b"fake-audio")
+        .await
+        .unwrap();
+    tokio::fs::write(output_dir.join("tts_test.txt"), b"not-audio")
+        .await
+        .unwrap();
+    server
+        .state
+        .kernel
+        .registry
+        .update_workspace(aid, Some(workspace))
+        .unwrap();
+
+    let resp = client
+        .get(format!(
+            "{}/api/agents/{}/output/tts_test.mp3",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/mpeg")
+    );
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"fake-audio");
+
+    let resp = client
+        .get(format!(
+            "{}/api/agents/{}/output/tts_test.txt",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "non-audio extensions must be rejected");
+
+    let resp = client
+        .get(format!(
+            "{}/api/agents/{}/output/missing.mp3",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
 }
 
 // ---------------------------------------------------------------------------

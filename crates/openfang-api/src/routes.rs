@@ -10772,6 +10772,128 @@ pub async fn serve_upload(Path(file_id): Path<String>) -> impl IntoResponse {
     }
 }
 
+/// GET /api/agents/{id}/output/{filename} — Serve a generated output file.
+///
+/// TTS writes `tts_<timestamp>.<format>` under the agent workspace's `output/`
+/// directory. Only regular audio files inside that directory are served.
+pub async fn serve_agent_output(
+    State(state): State<Arc<AppState>>,
+    Path((id, filename)): Path<(String, String)>,
+) -> axum::response::Response {
+    let agent_id: AgentId = match id.parse() {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invalid agent ID"})),
+            )
+                .into_response();
+        }
+    };
+
+    // Single path component only: no separators, no dot segments.
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Invalid output filename"})),
+        )
+            .into_response();
+    }
+
+    let ext = std::path::Path::new(&filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_type = match ext.as_str() {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "webm" => "audio/webm",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Unsupported output file type"})),
+            )
+                .into_response();
+        }
+    };
+
+    let workspace = match state.kernel.registry.get(agent_id) {
+        Some(entry) => match entry.manifest.workspace.clone() {
+            Some(workspace) => workspace,
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "Agent has no workspace"})),
+                )
+                    .into_response();
+            }
+        },
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Agent not found"})),
+            )
+                .into_response();
+        }
+    };
+
+    let output_dir = workspace.join("output");
+    let canonical_dir = match output_dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Output directory not found"})),
+            )
+                .into_response();
+        }
+    };
+    let canonical_file = match canonical_dir.join(&filename).canonicalize() {
+        Ok(file) => file,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Output file not found"})),
+            )
+                .into_response();
+        }
+    };
+    if !canonical_file.starts_with(&canonical_dir) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Output path escapes workspace"})),
+        )
+            .into_response();
+    }
+
+    let bytes = match tokio::fs::read(&canonical_file).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Output file not found"})),
+            )
+                .into_response();
+        }
+    };
+
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 // ---------------------------------------------------------------------------
 // Execution Approval System — backed by kernel.approval_manager
 // ---------------------------------------------------------------------------
