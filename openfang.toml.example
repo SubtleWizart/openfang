@@ -23,6 +23,13 @@ decay_rate = 0.05                         # Memory confidence decay rate
 listen_addr = "127.0.0.1:4200"           # OFP listen address
 # shared_secret = ""                      # Required for P2P authentication
 
+# Shared team workspace — accessible by all agents through the built-in file tools.
+# Use `shared:relative/path` in file_read/file_write/file_list/file_search/apply_patch.
+# Use `workspace:` or a bare relative path for the per-agent workspace, and
+# `state:` for private agent state. Prefer these built-in tools over MCP
+# filesystem tools for these roots.
+# shared_workspace = "~/.openfang/workspaces/shared"
+
 # Local TTS/STT via an OpenAI-compatible server (Lemonade example).
 # No API key is needed for a local custom base URL; a key is sent only when set.
 # [tts]

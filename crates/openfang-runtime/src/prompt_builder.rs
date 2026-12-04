@@ -27,6 +27,10 @@ pub struct PromptContext {
     pub mcp_summary: String,
     /// Agent workspace path.
     pub workspace_path: Option<String>,
+    /// Shared team workspace path, if configured.
+    pub shared_workspace_path: Option<String>,
+    /// Agent private state directory, if configured.
+    pub state_dir_path: Option<String>,
     /// SOUL.md content (persona).
     pub soul_md: Option<String>,
     /// USER.md content.
@@ -102,6 +106,15 @@ pub fn build_system_prompt(ctx: &PromptContext) -> String {
     let tools_section = build_tools_section(&ctx.granted_tools);
     if !tools_section.is_empty() {
         sections.push(tools_section);
+    }
+
+    // Section 3.5 — File locations and tool routing
+    if let Some(file_access) = build_file_access_section(
+        ctx.workspace_path.as_deref(),
+        ctx.shared_workspace_path.as_deref(),
+        ctx.state_dir_path.as_deref(),
+    ) {
+        sections.push(file_access);
     }
 
     // Section 4 — Memory Protocol (always present)
@@ -348,6 +361,50 @@ fn build_skills_section(skill_summary: &str, prompt_context: &str) -> String {
     out
 }
 
+fn build_file_access_section(
+    workspace_path: Option<&str>,
+    shared_workspace_path: Option<&str>,
+    state_dir_path: Option<&str>,
+) -> Option<String> {
+    if workspace_path.is_none() && shared_workspace_path.is_none() && state_dir_path.is_none() {
+        return None;
+    }
+
+    let mut lines = vec!["## File Access".to_string()];
+    if let Some(ws) = workspace_path {
+        lines.push(format!("- Your workspace: `{ws}`"));
+    }
+    if let Some(shared) = shared_workspace_path {
+        lines.push(format!("- Shared workspace: `{shared}`"));
+    }
+    if let Some(state) = state_dir_path {
+        lines.push(format!("- Private state: `{state}`"));
+    }
+
+    lines.push(String::new());
+    lines.push(
+        "Use the built-in file_read, file_write, file_list, file_search, \
+         create_directory, and apply_patch tools for these locations. Prefer \
+         them over MCP filesystem tools."
+            .to_string(),
+    );
+    lines.push(String::new());
+    if shared_workspace_path.is_some() {
+        lines.push("- `shared:relative/path` targets the shared workspace.".to_string());
+    }
+    lines.push(
+        "- `workspace:relative/path` or a bare relative path targets your workspace.".to_string(),
+    );
+    if state_dir_path.is_some() {
+        lines.push("- `state:relative/path` targets private agent state.".to_string());
+    }
+    lines.push(
+        "Use MCP filesystem tools only for external directories outside these roots.".to_string(),
+    );
+
+    Some(lines.join("\n"))
+}
+
 fn build_mcp_section(mcp_summary: &str) -> String {
     format!("## Connected Tool Servers (MCP)\n{}", mcp_summary.trim())
 }
@@ -547,7 +604,7 @@ pub fn tool_hint(name: &str) -> &'static str {
         "file_delete" => "delete a file",
         "file_move" => "move or rename a file",
         "file_copy" => "copy a file",
-        "file_search" => "search files by name pattern",
+        "file_search" => "search file names and contents",
 
         // Web
         "web_search" => "search the web for information",
@@ -977,6 +1034,32 @@ mod tests {
         let prompt = build_system_prompt(&ctx);
         assert!(prompt.contains("## Workspace"));
         assert!(prompt.contains("/home/user/project"));
+    }
+
+    #[test]
+    fn test_file_access_section() {
+        let mut ctx = basic_ctx();
+        ctx.workspace_path = Some("/home/user/project".to_string());
+        ctx.shared_workspace_path = Some("/home/user/shared".to_string());
+        ctx.state_dir_path = Some("/home/user/.openfang/workspaces/agent".to_string());
+
+        let prompt = build_system_prompt(&ctx);
+        assert!(prompt.contains("## File Access"));
+        assert!(prompt.contains("/home/user/shared"));
+        assert!(prompt.contains("`shared:relative/path`"));
+        assert!(prompt.contains("`state:relative/path`"));
+        assert!(prompt.contains("Prefer"));
+    }
+
+    #[test]
+    fn test_file_access_without_shared() {
+        let mut ctx = basic_ctx();
+        ctx.workspace_path = Some("/home/user/project".to_string());
+
+        let prompt = build_system_prompt(&ctx);
+        assert!(prompt.contains("## File Access"));
+        assert!(!prompt.contains("`shared:relative/path`"));
+        assert!(prompt.contains("MCP filesystem tools only for external"));
     }
 
     #[test]

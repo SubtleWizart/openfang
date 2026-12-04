@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Deserialize a `Vec<String>` that tolerates both string and integer elements.
 ///
@@ -1203,6 +1203,11 @@ pub struct KernelConfig {
     /// Root directory for agent workspaces. Default: `~/.openfang/workspaces`
     #[serde(default)]
     pub workspaces_dir: Option<PathBuf>,
+    /// Shared team workspace accessible by all agents through the built-in
+    /// file tools via the `shared:` path prefix. Default: `None` (disabled).
+    /// Example: `"~/.openfang/workspaces/shared"`.
+    #[serde(default)]
+    pub shared_workspace: Option<PathBuf>,
     /// Media understanding configuration.
     #[serde(default)]
     pub media: crate::media::MediaConfig,
@@ -1515,6 +1520,7 @@ impl Default for KernelConfig {
             extensions: ExtensionsConfig::default(),
             vault: VaultConfig::default(),
             workspaces_dir: None,
+            shared_workspace: None,
             media: crate::media::MediaConfig::default(),
             links: crate::media::LinkConfig::default(),
             reload: ReloadConfig::default(),
@@ -1550,6 +1556,12 @@ impl KernelConfig {
         self.workspaces_dir
             .clone()
             .unwrap_or_else(|| self.home_dir.join("workspaces"))
+    }
+
+    /// Resolved shared team workspace path, if configured.
+    /// Expands a leading `~` to the user's home directory.
+    pub fn effective_shared_workspace(&self) -> Option<PathBuf> {
+        self.shared_workspace.as_ref().map(|p| expand_tilde(p))
     }
 
     /// Resolve the API key env var name for a provider.
@@ -1613,6 +1625,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("extensions", &self.extensions)
             .field("vault", &format!("enabled={}", self.vault.enabled))
             .field("workspaces_dir", &self.workspaces_dir)
+            .field("shared_workspace", &self.shared_workspace)
             .field(
                 "media",
                 &format!(
@@ -1661,6 +1674,20 @@ impl std::fmt::Debug for KernelConfig {
             .field("skills", &format!("{} skill config(s)", self.skills.len()))
             .finish()
     }
+}
+
+/// Expand a leading `~` or `~/` to the user's home directory.
+fn expand_tilde(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        return dirs::home_dir().unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Resolve the OpenFang home directory.
@@ -3924,6 +3951,17 @@ mod tests {
         assert_eq!(config.log_level, "info");
         assert_eq!(config.api_listen, "127.0.0.1:50051");
         assert!(!config.network_enabled);
+    }
+
+    #[test]
+    fn test_effective_shared_workspace() {
+        let mut config = KernelConfig::default();
+        assert!(config.effective_shared_workspace().is_none());
+
+        config.shared_workspace = Some(PathBuf::from("~/openfang-shared-test"));
+        let resolved = config.effective_shared_workspace().unwrap();
+        assert!(!resolved.to_string_lossy().starts_with('~'));
+        assert!(resolved.ends_with("openfang-shared-test"));
     }
 
     #[test]
