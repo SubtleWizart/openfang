@@ -659,15 +659,32 @@ function chatPage() {
             text = self.sanitizeToolText(text);
             // Build tool cards from historical tool data
             var tools = (m.tools || []).map(function(t, idx) {
-              return {
+              var tool = {
                 id: (t.name || 'tool') + '-hist-' + idx,
                 name: t.name || 'unknown',
                 running: false,
                 expanded: true,
                 input: t.input || '',
                 result: t.result || '',
-                is_error: !!t.is_error
+                is_error: !!t.is_error,
+                _audioAutoplay: false
               };
+              if (t.name === 'text_to_speech' && t.result) {
+                try {
+                  var tts = JSON.parse(t.result);
+                  if (tts.saved_to) {
+                    var audioName = String(tts.saved_to).split(/[\\/]/).pop();
+                    tool._audioFile = tts.saved_to;
+                    tool._audioDuration = tts.duration_estimate_ms;
+                    if (audioName) {
+                      tool._audioUrl = '/api/agents/' +
+                        encodeURIComponent(agentId) +
+                        '/output/' + encodeURIComponent(audioName);
+                    }
+                  }
+                } catch(e) { /* not JSON */ }
+              }
+              return tool;
             });
             var images = (m.images || []).map(function(img) {
               return { file_id: img.file_id, filename: img.filename || 'image' };
@@ -907,32 +924,68 @@ function chatPage() {
           if (lastMsg3 && lastMsg3.tools) {
             for (var ri = lastMsg3.tools.length - 1; ri >= 0; ri--) {
               if (lastMsg3.tools[ri].name === data.tool && lastMsg3.tools[ri].running) {
-                lastMsg3.tools[ri].running = false;
-                lastMsg3.tools[ri].result = data.result || '';
-                lastMsg3.tools[ri].is_error = !!data.is_error;
+                // Replace the nested tool object instead of mutating it.
+                // Alpine does not reliably re-render x-if/x-for when a new
+                // property (such as _audioUrl) is added to an existing tool
+                // object, which made TTS players appear only after a reload.
+                var updatedTool = Object.assign({}, lastMsg3.tools[ri], {
+                  running: false,
+                  result: data.result || '',
+                  is_error: !!data.is_error
+                });
+
                 // Extract image URLs from image_generate or browser_screenshot results
                 if ((data.tool === 'image_generate' || data.tool === 'browser_screenshot') && !data.is_error) {
                   try {
                     var parsed = JSON.parse(data.result);
                     if (parsed.image_urls && parsed.image_urls.length) {
-                      lastMsg3.tools[ri]._imageUrls = parsed.image_urls;
+                      updatedTool._imageUrls = parsed.image_urls;
                     }
                   } catch(e) { /* not JSON */ }
                 }
+
                 // Extract audio file path from text_to_speech results
                 if (data.tool === 'text_to_speech' && !data.is_error) {
                   try {
                     var ttsResult = JSON.parse(data.result);
                     if (ttsResult.saved_to) {
-                      lastMsg3.tools[ri]._audioFile = ttsResult.saved_to;
-                      lastMsg3.tools[ri]._audioDuration = ttsResult.duration_estimate_ms;
+                      // Only the newest live TTS result autoplays. Pause any
+                      // card audio already playing and clear older autoplay
+                      // flags so re-renders cannot restart them.
+                      for (var mi = 0; mi < this.messages.length; mi++) {
+                        var mtools = this.messages[mi].tools || [];
+                        for (var ti = 0; ti < mtools.length; ti++) {
+                          mtools[ti]._audioAutoplay = false;
+                        }
+                      }
+                      var playingAudio = document.querySelectorAll('audio');
+                      for (var ai = 0; ai < playingAudio.length; ai++) {
+                        try { playingAudio[ai].pause(); } catch(e) { /* ignore */ }
+                      }
+
+                      updatedTool._audioFile = ttsResult.saved_to;
+                      updatedTool._audioDuration = ttsResult.duration_estimate_ms;
+                      var audioName = String(ttsResult.saved_to).split(/[\\/]/).pop();
+                      if (audioName && this.currentAgent) {
+                        updatedTool._audioUrl = '/api/agents/' +
+                          encodeURIComponent(this.currentAgent.id) +
+                          '/output/' + encodeURIComponent(audioName);
+                        updatedTool._audioAutoplay = true;
+                      }
                     }
                   } catch(e) { /* not JSON */ }
                 }
+
+                // Change the key so x-for rebuilds the card and its x-if
+                // blocks see the newly added URLs immediately.
+                updatedTool.id = (updatedTool.id || updatedTool.name) + '-done';
+                var newTools = lastMsg3.tools.slice();
+                newTools.splice(ri, 1, updatedTool);
+                var newMsg = Object.assign({}, lastMsg3, { tools: newTools });
+                this.messages.splice(trIdx, 1, newMsg);
                 break;
               }
             }
-            this.messages.splice(trIdx, 1, lastMsg3);
           }
           this.scrollToBottom();
           break;
@@ -943,24 +996,42 @@ function chatPage() {
           if (data.context_pressure) {
             this.contextPressure = data.context_pressure;
           }
-          // Collect streamed text before removing streaming messages
+          // Finalize the streaming message in place instead of removing it
+          // and pushing a replacement. The message list is keyed by msg.id,
+          // so replacing it tears down the tool card DOM — including a TTS
+          // <audio> element that may still be playing.
           var streamedText = '';
-          var streamedTools = [];
+          var streamers = [];
           this.messages.forEach(function(m) {
-            if (m.streaming && !m.thinking && m.role === 'agent') {
-              streamedText += m.text || '';
-              streamedTools = streamedTools.concat(m.tools || []);
+            if (m.streaming && m.role === 'agent') {
+              if (!m.thinking) streamedText += m.text || '';
+              streamers.push(m);
             }
           });
+          var keep = streamers.length ? streamers[streamers.length - 1] : null;
+          // Fold tool cards from any earlier streamed messages into the one
+          // we keep. In the normal one-message-per-turn flow this is a no-op.
+          if (keep) {
+            var extraTools = [];
+            streamers.forEach(function(m) {
+              if (m !== keep) extraTools = extraTools.concat(m.tools || []);
+            });
+            if (extraTools.length) {
+              keep.tools = extraTools.concat(keep.tools || []);
+            }
+          }
+          var streamedTools = keep ? (keep.tools || []) : [];
           streamedTools.forEach(function(t) {
             t.running = false;
+            // The live TTS element already autoplayed when the result
+            // arrived; clear the flag so a re-render cannot restart it.
+            t._audioAutoplay = false;
             // Text-detected tool calls (model leaked as text) — mark as not executed
             if (t.id && t.id.indexOf('-txt-') !== -1 && !t.result) {
               t.result = 'Model attempted this call as text (not executed via tool system)';
               t.is_error = true;
             }
           });
-          this.messages = this.messages.filter(function(m) { return !m.thinking && !m.streaming; });
           var meta = (data.input_tokens || 0) + ' in / ' + (data.output_tokens || 0) + ' out';
           if (data.cost_usd != null) meta += ' | $' + data.cost_usd.toFixed(4);
           if (data.iterations) meta += ' | ' + data.iterations + ' iter';
@@ -969,11 +1040,27 @@ function chatPage() {
           var finalText = (data.content && data.content.trim()) ? data.content : streamedText;
           // Strip raw function-call JSON that some models leak as text
           finalText = this.sanitizeToolText(finalText);
-          // If text is empty but tools ran, show a summary
-          if (!finalText.trim() && streamedTools.length) {
-            finalText = '';
+          if (keep) {
+            keep.text = finalText;
+            keep.meta = meta;
+            keep.thinking = false;
+            keep.streaming = false;
+            keep.ts = Date.now();
           }
-          this.messages.push({ id: ++msgId, role: 'agent', text: finalText, meta: meta, tools: streamedTools, ts: Date.now() });
+          // Drop transient messages, but never the one we just finalized.
+          for (var rmi = this.messages.length - 1; rmi >= 0; rmi--) {
+            var rm = this.messages[rmi];
+            if (keep && rm.id === keep.id) continue;
+            if (rm.thinking || rm.streaming) this.messages.splice(rmi, 1);
+          }
+          if (keep) {
+            // Splice-in-place so Alpine re-evaluates the bindings while
+            // keeping the same keyed DOM node (and its audio element).
+            var keepIdx = this.messages.indexOf(keep);
+            if (keepIdx !== -1) this.messages.splice(keepIdx, 1, keep);
+          } else {
+            this.messages.push({ id: ++msgId, role: 'agent', text: finalText, meta: meta, tools: streamedTools, ts: Date.now() });
+          }
           this.sending = false;
           this.tokenCount = 0;
           this.scrollToBottom();
@@ -987,7 +1074,31 @@ function chatPage() {
         case 'silent_complete':
           // Agent intentionally chose not to reply (NO_REPLY)
           this._clearTypingTimeout();
-          this.messages = this.messages.filter(function(m) { return !m.thinking && !m.streaming; });
+          // Preserve the streaming message only if it holds tool cards. This
+          // keeps a TTS <audio> element (and its playback) alive while still
+          // suppressing an empty chat bubble.
+          var silentKeep = null;
+          this.messages.forEach(function(m) {
+            if (m.streaming && m.role === 'agent') silentKeep = m;
+          });
+          if (!silentKeep || !silentKeep.tools || !silentKeep.tools.length) {
+            silentKeep = null;
+          }
+          if (silentKeep) {
+            silentKeep.text = '';
+            silentKeep.thinking = false;
+            silentKeep.streaming = false;
+            silentKeep.ts = Date.now();
+          }
+          for (var smi = this.messages.length - 1; smi >= 0; smi--) {
+            var sm = this.messages[smi];
+            if (silentKeep && sm.id === silentKeep.id) continue;
+            if (sm.thinking || sm.streaming) this.messages.splice(smi, 1);
+          }
+          if (silentKeep) {
+            var silentIdx = this.messages.indexOf(silentKeep);
+            if (silentIdx !== -1) this.messages.splice(silentIdx, 1, silentKeep);
+          }
           this.sending = false;
           this.tokenCount = 0;
           // No message bubble added — the agent was silent

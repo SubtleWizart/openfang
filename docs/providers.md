@@ -329,7 +329,12 @@ For Gemini specifically, either `GEMINI_API_KEY` or `GOOGLE_API_KEY` will work.
 **Setup:**
 1. Install vLLM: `pip install vllm`
 2. Start the server: `python -m vllm.entrypoints.openai.api_server --model <model-name>`
-3. No env var needed
+3. No env var needed unless the server uses `--api-key`; then set
+   `VLLM_API_KEY`
+
+The `vllm-local` placeholder resolves to a model discovered from the server.
+Set the exact model ID in the agent config when the server hosts multiple
+models.
 
 ---
 
@@ -339,11 +344,11 @@ For Gemini specifically, either `GEMINI_API_KEY` or `GOOGLE_API_KEY` will work.
 |---|---|
 | **Display Name** | LM Studio |
 | **Driver** | OpenAI-compatible |
-| **Env Var** | `LMSTUDIO_API_KEY` (not required) |
+| **Env Var** | `LMSTUDIO_API_KEY` (only when token auth is enabled) |
 | **Base URL** | `http://localhost:1234/v1` |
-| **Key Required** | **No** |
+| **Key Required** | **No**, unless LM Studio token auth is enabled |
 | **Free Tier** | Free (local) |
-| **Auth** | None (local) |
+| **Auth** | None by default; optional bearer token |
 | **Models** | 1 builtin + auto-discovered |
 
 **Available Models (builtin):**
@@ -353,7 +358,14 @@ For Gemini specifically, either `GEMINI_API_KEY` or `GOOGLE_API_KEY` will work.
 1. Download LM Studio from [lmstudio.ai](https://lmstudio.ai)
 2. Download a model from the built-in model browser
 3. Start the local server from the "Local Server" tab
-4. No env var needed
+4. If LM Studio requires an API token, save it as `LMSTUDIO_API_KEY` in
+   `~/.openfang/.env` (LM Studio's own `LM_API_TOKEN` name is also accepted)
+
+The setup wizard probes port 1234 before Ollama's 11434 and selects
+`lmstudio-local`. The kernel resolves that placeholder to a real model
+discovered from LM Studio. With multiple models loaded, set the exact model ID
+in the agent config (for example `model = "google/gemma-4-26b-a4b"`) instead of
+the placeholder.
 
 ---
 

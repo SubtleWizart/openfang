@@ -1446,7 +1446,11 @@ fn detect_best_provider() -> (&'static str, &'static str, &'static str) {
         ui::success("Detected Gemini (GOOGLE_API_KEY)");
         return ("gemini", "GOOGLE_API_KEY", "gemini-2.5-flash");
     }
-    // Check if Ollama is running locally (no API key needed)
+    // Check for local providers (no API key needed). LM Studio first — user preference.
+    if check_lmstudio_available() {
+        ui::success("Detected LM Studio running locally (no API key needed)");
+        return ("lmstudio", "LMSTUDIO_API_KEY", "lmstudio-local");
+    }
     if check_ollama_available() {
         ui::success("Detected Ollama running locally (no API key needed)");
         return ("ollama", "OLLAMA_API_KEY", "llama3.2");
@@ -1498,6 +1502,46 @@ mod provider_list_tests {
         assert_eq!(model, "MiniMax-M2.7");
         assert_eq!(display, "MiniMax");
     }
+}
+
+/// Resolve the LM Studio probe address.
+///
+/// Honors `LMSTUDIO_BASE_URL` / `LMSTUDIO_HOST` so a LAN-only bind is still
+/// detected; falls back to the default `127.0.0.1:1234`.
+fn lmstudio_probe_addr() -> std::net::SocketAddr {
+    use std::net::ToSocketAddrs;
+
+    let raw = std::env::var("LMSTUDIO_BASE_URL")
+        .ok()
+        .or_else(|| std::env::var("LMSTUDIO_HOST").ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if let Some(raw) = raw {
+        let without_scheme = raw.split("://").nth(1).unwrap_or(&raw);
+        let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
+        let host_port = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:1234")
+        };
+        if let Ok(mut addrs) = host_port.to_socket_addrs() {
+            if let Some(addr) = addrs.next() {
+                return addr;
+            }
+        }
+    }
+
+    std::net::SocketAddr::from(([127, 0, 0, 1], 1234))
+}
+
+/// Quick probe to check if LM Studio is running locally (port 1234 by default).
+fn check_lmstudio_available() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &lmstudio_probe_addr(),
+        std::time::Duration::from_millis(500),
+    )
+    .is_ok()
 }
 
 /// Quick probe to check if Ollama is running on localhost.

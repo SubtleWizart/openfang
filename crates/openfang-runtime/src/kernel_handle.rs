@@ -126,6 +126,13 @@ pub trait KernelHandle: Send + Sync {
         Err("Cron scheduler not available".to_string())
     }
 
+    /// Update an existing cron job. `patch` may carry any subset of
+    /// `name`, `enabled`, `schedule`, `message`, and `delivery_targets`.
+    async fn cron_update(&self, job_id: &str, patch: serde_json::Value) -> Result<String, String> {
+        let _ = (job_id, patch);
+        Err("Cron scheduler not available".to_string())
+    }
+
     /// Check if a tool requires approval based on current policy.
     fn requires_approval(&self, tool_name: &str) -> bool {
         let _ = tool_name;

@@ -1,7 +1,7 @@
 //! Route handlers for the OpenFang API.
 
 use crate::types::*;
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Extension, Multipart, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -43,6 +43,30 @@ pub struct AppState {
     /// Thread-safe mutable budget config. Updated via PUT /api/budget.
     /// Initialized from `kernel.config.budget` at startup.
     pub budget_config: Arc<tokio::sync::RwLock<openfang_types::config::BudgetConfig>>,
+}
+
+/// Enforce operator-level access for cross-agent mutations.
+///
+/// A missing extension is allowed for test harnesses that build routers
+/// without the auth layer; production always inserts it.
+fn require_operator_opt(
+    auth: &Option<Extension<crate::middleware::AuthVia>>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    match auth {
+        None => Ok(()),
+        Some(Extension(auth_via)) => {
+            if *auth_via == crate::middleware::AuthVia::Credential {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({
+                        "error": "Operator authentication required: present an API key (Authorization: Bearer) or log in to the dashboard. Loopback without a credential is not sufficient."
+                    })),
+                ))
+            }
+        }
+    }
 }
 
 /// POST /api/agents — Spawn a new agent.
@@ -7080,6 +7104,7 @@ pub async fn mcp_http(
             Some(&state.kernel.browser_ctx),
             None,
             None,
+            None, // shared_root — MCP tools are sandboxed by their own server
             Some(&state.kernel.media_engine),
             None, // exec_policy
             if state.kernel.config.tts.enabled {
@@ -7093,6 +7118,7 @@ pub async fn mcp_http(
                 None
             },
             Some(&*state.kernel.process_manager),
+            None, // state_dir — MCP tools are sandboxed by their own server
         )
         .await;
 
@@ -9184,8 +9210,12 @@ pub async fn list_schedules(State(state): State<Arc<AppState>>) -> impl IntoResp
 /// POST /api/schedules — Create a new scheduled job in the cron scheduler.
 pub async fn create_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let name_raw = match req["name"].as_str() {
         Some(n) if !n.is_empty() => n.to_string(),
         _ => {
@@ -9354,14 +9384,18 @@ pub async fn create_schedule(
 
 /// PUT /api/schedules/:id — Update a scheduled job.
 ///
-/// Supports toggling `enabled`. Other fields are not mutable without a
-/// delete+recreate (the underlying cron scheduler does not expose in-place
-/// edits); those are accepted but ignored with a note in the response.
+/// Delegates to the kernel's single update path, which supports name,
+/// schedule, message, enabled, and delivery_targets. Requires an operator
+/// credential (API key or dashboard session).
 pub async fn update_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -9380,81 +9414,51 @@ pub async fn update_schedule(
         );
     }
 
-    let mut note: Option<&'static str> = None;
-    if let Some(enabled) = req.get("enabled").and_then(|v| v.as_bool()) {
-        if let Err(e) = state.kernel.cron_scheduler.set_enabled(cj_id, enabled) {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": format!("{e}")})),
-            );
-        }
-        let _ = state.kernel.cron_scheduler.persist();
-    }
-
-    // Apply a full replacement of delivery_targets when supplied. Validation
-    // is done up front via serde so a bad entry produces a 400 rather than
-    // silently replacing the list with the valid subset.
-    if let Some(raw_targets) = req.get("delivery_targets") {
-        if !raw_targets.is_array() {
+    // Normalize the legacy key names (`cron` -> `schedule`) then delegate to
+    // the kernel's single update path, which handles name, schedule, message,
+    // enabled and delivery_targets atomically.
+    let mut body = req.clone();
+    if let Some(cron) = req.get("cron").cloned() {
+        if req.get("schedule").is_some() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "delivery_targets must be an array"})),
+                Json(serde_json::json!({"error": "Provide either 'cron' or 'schedule', not both"})),
             );
         }
-        let arr = raw_targets.as_array().unwrap();
-        let mut parsed: Vec<openfang_types::scheduler::CronDeliveryTarget> =
-            Vec::with_capacity(arr.len());
-        for (idx, t) in arr.iter().enumerate() {
-            match serde_json::from_value::<openfang_types::scheduler::CronDeliveryTarget>(t.clone())
-            {
-                Ok(dt) => parsed.push(dt),
-                Err(e) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("delivery_targets[{idx}] invalid: {e}")
-                        })),
-                    );
-                }
-            }
-        }
-        if let Err(e) = state
-            .kernel
-            .cron_scheduler
-            .set_delivery_targets(cj_id, parsed)
-        {
+        body["schedule"] = cron;
+    }
+    if let Some(message) = req.get("message").cloned() {
+        body["message"] = message;
+    }
+    body["job_id"] = serde_json::Value::String(id.clone());
+
+    let result = match state.kernel.cron_update(&id, body).await {
+        Ok(result) => result,
+        Err(e) => {
             return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": format!("{e}")})),
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": e})),
             );
         }
-        let _ = state.kernel.cron_scheduler.persist();
-    }
+    };
 
-    if req.get("name").is_some()
-        || req.get("cron").is_some()
-        || req.get("agent_id").is_some()
-        || req.get("message").is_some()
-    {
-        note = Some("Only 'enabled' and 'delivery_targets' are mutable; delete and recreate to change other fields.");
-    }
-
-    let mut body = serde_json::json!({"status": "updated", "schedule_id": id});
-    if let Some(n) = note {
-        body["note"] = serde_json::Value::String(n.to_string());
-    }
+    let mut out = serde_json::json!({"status": "updated", "schedule_id": id, "result": result});
     // Echo the new view so callers can confirm without a second GET.
     if let Some(job) = state.kernel.cron_scheduler.get_job(cj_id) {
-        body["schedule"] = cron_job_to_schedule_view(&state.kernel, &job);
+        out["schedule"] = cron_job_to_schedule_view(&state.kernel, &job);
     }
-    (StatusCode::OK, Json(body))
+    (StatusCode::OK, Json(out))
 }
 
 /// DELETE /api/schedules/:id — Remove a scheduled job from the cron scheduler.
 pub async fn delete_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -9483,8 +9487,12 @@ pub async fn delete_schedule(
 /// POST /api/schedules/:id/run — Manually run a scheduled job now.
 pub async fn run_schedule(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -10766,6 +10774,128 @@ pub async fn serve_upload(Path(file_id): Path<String>) -> impl IntoResponse {
     }
 }
 
+/// GET /api/agents/{id}/output/{filename} — Serve a generated output file.
+///
+/// TTS writes `tts_<timestamp>.<format>` under the agent workspace's `output/`
+/// directory. Only regular audio files inside that directory are served.
+pub async fn serve_agent_output(
+    State(state): State<Arc<AppState>>,
+    Path((id, filename)): Path<(String, String)>,
+) -> axum::response::Response {
+    let agent_id: AgentId = match id.parse() {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invalid agent ID"})),
+            )
+                .into_response();
+        }
+    };
+
+    // Single path component only: no separators, no dot segments.
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Invalid output filename"})),
+        )
+            .into_response();
+    }
+
+    let ext = std::path::Path::new(&filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_type = match ext.as_str() {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "webm" => "audio/webm",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Unsupported output file type"})),
+            )
+                .into_response();
+        }
+    };
+
+    let workspace = match state.kernel.registry.get(agent_id) {
+        Some(entry) => match entry.manifest.workspace.clone() {
+            Some(workspace) => workspace,
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": "Agent has no workspace"})),
+                )
+                    .into_response();
+            }
+        },
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Agent not found"})),
+            )
+                .into_response();
+        }
+    };
+
+    let output_dir = workspace.join("output");
+    let canonical_dir = match output_dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Output directory not found"})),
+            )
+                .into_response();
+        }
+    };
+    let canonical_file = match canonical_dir.join(&filename).canonicalize() {
+        Ok(file) => file,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Output file not found"})),
+            )
+                .into_response();
+        }
+    };
+    if !canonical_file.starts_with(&canonical_dir) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Output path escapes workspace"})),
+        )
+            .into_response();
+    }
+
+    let bytes = match tokio::fs::read(&canonical_file).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "Output file not found"})),
+            )
+                .into_response();
+        }
+    };
+
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 // ---------------------------------------------------------------------------
 // Execution Approval System — backed by kernel.approval_manager
 // ---------------------------------------------------------------------------
@@ -11343,8 +11473,12 @@ pub async fn list_cron_jobs(
 /// POST /api/cron/jobs — Create a new cron job.
 pub async fn create_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let agent_id = body["agent_id"].as_str().unwrap_or("");
     match state.kernel.cron_create(agent_id, body.clone()).await {
         Ok(result) => (
@@ -11358,11 +11492,54 @@ pub async fn create_cron_job(
     }
 }
 
+/// PUT /api/cron/jobs/{id} — Update an existing cron job.
+pub async fn update_cron_job(
+    State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
+    // 404 for unknown jobs (rather than a generic 400 from the update path).
+    let cj_id = match uuid::Uuid::parse_str(&id) {
+        Ok(u) => openfang_types::scheduler::CronJobId(u),
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invalid job ID"})),
+            );
+        }
+    };
+    if state.kernel.cron_scheduler.get_job(cj_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Cron job not found"})),
+        );
+    }
+    let mut body = body;
+    if body.get("job_id").is_none() {
+        body["job_id"] = serde_json::Value::String(id.clone());
+    }
+    match state.kernel.cron_update(&id, body).await {
+        Ok(result) => (StatusCode::OK, Json(serde_json::json!({"result": result}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        ),
+    }
+}
+
 /// DELETE /api/cron/jobs/{id} — Delete a cron job.
 pub async fn delete_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     match uuid::Uuid::parse_str(&id) {
         Ok(uuid) => {
             let job_id = openfang_types::scheduler::CronJobId(uuid);
@@ -11390,9 +11567,13 @@ pub async fn delete_cron_job(
 /// PUT /api/cron/jobs/{id}/enable — Enable or disable a cron job.
 pub async fn toggle_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let enabled = body["enabled"].as_bool().unwrap_or(true);
     match uuid::Uuid::parse_str(&id) {
         Ok(uuid) => {
@@ -11455,8 +11636,12 @@ pub async fn cron_job_status(
 /// `GET /api/cron/jobs/{id}/status`.
 pub async fn run_cron_job(
     State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::middleware::AuthVia>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = require_operator_opt(&auth) {
+        return e;
+    }
     let uuid = match uuid::Uuid::parse_str(&id) {
         Ok(u) => u,
         Err(_) => {
@@ -12970,6 +13155,28 @@ mod uninstall_agent_tests {
         assert!(
             home.join("escape").is_dir(),
             "sibling dir outside agents/ must NOT be deleted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod authz_tests {
+    use super::*;
+
+    #[test]
+    fn operator_auth_requires_a_credential() {
+        assert!(
+            require_operator_opt(&None).is_ok(),
+            "test harnesses are exempt"
+        );
+        assert!(
+            require_operator_opt(&Some(Extension(crate::middleware::AuthVia::Credential))).is_ok()
+        );
+        assert!(
+            require_operator_opt(&Some(Extension(crate::middleware::AuthVia::Bypass))).is_err()
+        );
+        assert!(
+            require_operator_opt(&Some(Extension(crate::middleware::AuthVia::Public))).is_err()
         );
     }
 }

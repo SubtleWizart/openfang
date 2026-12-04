@@ -283,6 +283,9 @@ impl CronJob {
         // -- delivery --
         self.validate_delivery()?;
 
+        // -- fan-out delivery targets --
+        Self::validate_delivery_targets(&self.delivery_targets)?;
+
         Ok(())
     }
 
@@ -413,6 +416,59 @@ impl CronJob {
                 }
             }
             CronDelivery::None | CronDelivery::LastChannel => {}
+        }
+        Ok(())
+    }
+
+    /// Validate fan-out delivery targets (shared by create and update paths
+    /// via [`CronJob::validate`]).
+    ///
+    /// This is syntactic validation only (shapes, schemes, lengths, `..`
+    /// rejection). Network policy (SSRF) is enforced separately at the
+    /// kernel layer with `check_ssrf` and at delivery time, since this
+    /// crate cannot depend on the runtime's network helpers.
+    pub fn validate_delivery_targets(targets: &[CronDeliveryTarget]) -> Result<(), String> {
+        const MAX_TARGET_PATH_LEN: usize = 1024;
+        const MAX_TARGET_FIELD_LEN: usize = 512;
+        for (idx, t) in targets.iter().enumerate() {
+            let err = |msg: &str| format!("delivery_targets[{idx}] invalid: {msg}");
+            match t {
+                CronDeliveryTarget::Channel {
+                    channel_type,
+                    recipient,
+                } => {
+                    if channel_type.is_empty() || channel_type.len() > MAX_TARGET_FIELD_LEN {
+                        return Err(err("channel type must be 1-512 chars"));
+                    }
+                    if recipient.is_empty() || recipient.len() > MAX_TARGET_FIELD_LEN {
+                        return Err(err("recipient must be 1-512 chars"));
+                    }
+                }
+                CronDeliveryTarget::Webhook { url, .. } => {
+                    if !url.starts_with("http://") && !url.starts_with("https://") {
+                        return Err(err("webhook URL must start with http:// or https://"));
+                    }
+                    if url.len() > MAX_WEBHOOK_URL_LEN {
+                        return Err(err("webhook URL too long"));
+                    }
+                }
+                CronDeliveryTarget::LocalFile { path, .. } => {
+                    if path.is_empty() || path.len() > MAX_TARGET_PATH_LEN {
+                        return Err(err("file path must be 1-1024 chars"));
+                    }
+                    if std::path::Path::new(path)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(err("file path must not contain '..'"));
+                    }
+                }
+                CronDeliveryTarget::Email { to, .. } => {
+                    if to.is_empty() || to.len() > MAX_TARGET_FIELD_LEN {
+                        return Err(err("email recipient must be 1-512 chars"));
+                    }
+                }
+            }
         }
         Ok(())
     }

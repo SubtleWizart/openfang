@@ -273,6 +273,74 @@ fn is_metadata_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// Check a user-configured webhook URL.
+///
+/// Stricter than nothing but deliberately softer than [`check_ssrf`]:
+/// private/loopback destinations are ALLOWED because LAN webhooks (Home
+/// Assistant, local dashboards, CI runners) are the primary legitimate use
+/// case for cron fan-out. What is always blocked:
+/// - non-`http(s)` schemes,
+/// - cloud metadata endpoints by hostname (`169.254.169.254`,
+///   `metadata.google.internal`, …) and by resolved IP (checked
+///   unconditionally, no allowlist override),
+/// - unspecified/zero addresses.
+///
+/// Used for cron `delivery_targets` at validate time (kernel) and again at
+/// delivery time, so pre-existing jobs with bad URLs fail safe too.
+pub fn check_webhook_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("Only http:// and https:// URLs are allowed".to_string());
+    }
+
+    let host = extract_host(url);
+    let hostname = if host.starts_with('[') {
+        host.find(']').map(|i| &host[..=i]).unwrap_or(&host)
+    } else {
+        host.split(':').next().unwrap_or(&host)
+    };
+
+    // Hostname blocklist (catches metadata endpoints without DNS).
+    // Unconditionally blocked.
+    let blocked = [
+        "metadata.google.internal",
+        "metadata.aws.internal",
+        "instance-data",
+        "169.254.169.254",
+        "100.100.100.200", // Alibaba Cloud IMDS
+        "192.0.0.192",     // Azure IMDS alternative
+        "0.0.0.0",
+        "::",
+    ];
+    if blocked.contains(&hostname) {
+        return Err(format!(
+            "webhook blocked: {hostname} is a restricted hostname"
+        ));
+    }
+
+    // Resolve DNS and block metadata/unspecified IPs unconditionally.
+    // Private and loopback IPs are permitted (LAN webhooks are legit).
+    use std::net::ToSocketAddrs;
+    let port = if url.starts_with("https") { 443 } else { 80 };
+    let socket_addr = format!("{hostname}:{port}");
+    if let Ok(addrs) = socket_addr.to_socket_addrs() {
+        for addr in addrs {
+            let ip = addr.ip();
+            if is_metadata_ip(&ip) {
+                return Err(format!(
+                    "webhook blocked: {hostname} resolves to metadata IP {ip}"
+                ));
+            }
+            if ip.is_unspecified() {
+                return Err(format!(
+                    "webhook blocked: {hostname} resolves to unspecified IP {ip}"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Check if a hostname matches any entry in the allowlist.
 /// Supports exact match and wildcard domains (`*.example.com`).
 fn is_host_allowed(hostname: &str, allowed_hosts: &[String]) -> bool {
@@ -537,5 +605,20 @@ mod tests {
         let base: IpAddr = "10.0.0.0".parse().unwrap();
         assert!(ip_in_cidr(&ip_in, &base, 8));
         assert!(!ip_in_cidr(&ip_out, &base, 8));
+    }
+
+    #[test]
+    fn test_webhook_url_blocks_non_http_and_metadata() {
+        assert!(check_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(check_webhook_url("http://metadata.google.internal/").is_err());
+        assert!(check_webhook_url("file:///etc/passwd").is_err());
+        assert!(check_webhook_url("ftp://example.com/x").is_err());
+    }
+
+    #[test]
+    fn test_webhook_url_allows_lan_and_public() {
+        assert!(check_webhook_url("http://192.168.1.10:8123/api/webhook/x").is_ok());
+        assert!(check_webhook_url("http://127.0.0.1:9999/hook").is_ok());
+        assert!(check_webhook_url("https://example.com/hook").is_ok());
     }
 }

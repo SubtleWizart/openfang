@@ -369,6 +369,8 @@ fn generate_identity_files(workspace: &Path, manifest: &AgentManifest) {
          - Store important context in memory (memory_store) proactively.\n\
          - Search memory (memory_recall) before asking the user for context they may have given before.\n\n\
          ## Tool Usage Protocols\n\
+         - Use built-in file tools for your workspace (`workspace:` or a bare relative path) and the shared workspace (`shared:`).\n\
+         - Use MCP filesystem tools only for external directories outside those roots.\n\
          - file_read BEFORE file_write \u{2014} always understand what exists.\n\
          - web_search for current info, web_fetch for specific URLs.\n\
          - browser_* for interactive sites that need clicks/forms.\n\
@@ -543,6 +545,59 @@ fn gethostname() -> Option<String> {
     #[cfg(not(any(unix, windows)))]
     {
         None
+    }
+}
+
+/// Resolve generic local-provider placeholder model IDs to a real model
+/// discovered from the provider's model listing.
+///
+/// `lmstudio-local` and `vllm-local` are builtin catalog entries, not actual
+/// model IDs. Sending them to a server that hosts multiple models makes the
+/// provider unable to route the request. When the catalog has discovered real
+/// models for the provider, use the first one.
+fn resolve_placeholder_model(
+    manifest: &mut AgentManifest,
+    catalog: &openfang_runtime::model_catalog::ModelCatalog,
+) {
+    let placeholder = manifest.model.model.as_str();
+    let provider = manifest.model.provider.as_str();
+    let is_placeholder = matches!(
+        (provider, placeholder),
+        ("lmstudio", "lmstudio-local") | ("vllm", "vllm-local")
+    );
+    if !is_placeholder {
+        return;
+    }
+
+    let discovered: Vec<String> = catalog
+        .list_models()
+        .iter()
+        .filter(|m| {
+            m.provider == provider
+                && m.tier == openfang_types::model_catalog::ModelTier::Local
+                && m.id != placeholder
+        })
+        .map(|m| m.id.clone())
+        .collect();
+
+    if let Some(actual) = discovered.first() {
+        warn!(
+            agent = %manifest.name,
+            placeholder = placeholder,
+            resolved = actual,
+            "Configured model '{placeholder}' is a generic placeholder for {provider}. \
+             Using discovered model '{actual}'. Set an explicit model name in your agent config."
+        );
+        manifest.model.model.clone_from(actual);
+    } else {
+        warn!(
+            agent = %manifest.name,
+            placeholder = placeholder,
+            provider = provider,
+            "Provider '{provider}' is configured with placeholder '{placeholder}' but no models \
+             were discovered. Make sure the server is running and has at least one model loaded, \
+             or set an explicit model name in your agent config."
+        );
     }
 }
 
@@ -1168,6 +1223,25 @@ impl OpenFangKernel {
         let initial_broadcast = config.broadcast.clone();
         let auto_reply_engine = crate::auto_reply::AutoReplyEngine::new(config.auto_reply.clone());
 
+        // Ensure the configured shared workspace exists so sandbox
+        // canonicalization succeeds on first use.
+        if let Some(shared) = config.effective_shared_workspace() {
+            if let Err(e) = std::fs::create_dir_all(&shared) {
+                warn!(
+                    path = %shared.display(),
+                    "Failed to create shared workspace: {e}"
+                );
+            } else {
+                info!(path = %shared.display(), "Shared workspace ready");
+            }
+        }
+
+        info!(
+            default_secs = config.tool_timeouts.default_secs,
+            agent_secs = config.tool_timeouts.agent_secs,
+            "Tool timeouts configured"
+        );
+
         let kernel = Self {
             config,
             registry: AgentRegistry::new(),
@@ -1295,41 +1369,10 @@ impl OpenFangKernel {
                                         if disk_manifest.exec_policy.is_some() {
                                             disk_has_exec_policy_override = true;
                                         }
-                                        // Compare key fields to detect changes.
-                                        // IMPORTANT: keep this list in sync with AgentManifest
-                                        // fields that users may legitimately edit in agent.toml.
-                                        // Missing a field here means changes to it are silently
-                                        // ignored until the agent is deleted and recreated.
-                                        let changed = disk_manifest.name != entry.manifest.name
-                                            || disk_manifest.description
-                                                != entry.manifest.description
-                                            || disk_manifest.model.system_prompt
-                                                != entry.manifest.model.system_prompt
-                                            || disk_manifest.model.provider
-                                                != entry.manifest.model.provider
-                                            || disk_manifest.model.model
-                                                != entry.manifest.model.model
-                                            || disk_manifest.capabilities.tools
-                                                != entry.manifest.capabilities.tools
-                                            || disk_manifest.tool_allowlist
-                                                != entry.manifest.tool_allowlist
-                                            || disk_manifest.tool_blocklist
-                                                != entry.manifest.tool_blocklist
-                                            || disk_manifest.skills != entry.manifest.skills
-                                            || disk_manifest.mcp_servers
-                                                != entry.manifest.mcp_servers
-                                            // Fields previously missing from this check (#1087):
-                                            // Only compare workspace when the TOML explicitly sets
-                                            // one, so the kernel-assigned default path in the DB
-                                            // is not overwritten for agents that omit the field.
-                                            || disk_manifest.workspace.as_ref().is_some_and(
-                                                |w| Some(w) != entry.manifest.workspace.as_ref(),
-                                            )
-                                            || disk_manifest.schedule != entry.manifest.schedule
-                                            || disk_manifest.autonomous != entry.manifest.autonomous
-                                            || disk_manifest.resources != entry.manifest.resources
-                                            || disk_manifest.exec_policy
-                                                != entry.manifest.exec_policy;
+                                        let changed = agent_manifest_differs_from_disk(
+                                            &disk_manifest,
+                                            &entry.manifest,
+                                        );
                                         if changed {
                                             info!(
                                                 agent = %name,
@@ -2110,16 +2153,20 @@ impl OpenFangKernel {
             by_messages || by_tokens || by_quota
         };
 
-        let driver = self.resolve_driver(&entry.manifest)?;
+        let mut manifest = entry.manifest.clone();
+        if let Ok(catalog) = self.model_catalog.read() {
+            resolve_placeholder_model(&mut manifest, &catalog);
+        }
+
+        let driver = self.resolve_driver(&manifest)?;
 
         // Look up model's actual context window from the catalog
         let ctx_window = self.model_catalog.read().ok().and_then(|cat| {
-            cat.find_model(&entry.manifest.model.model)
+            cat.find_model(&manifest.model.model)
                 .map(|m| m.context_window as usize)
         });
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
-        let mut manifest = entry.manifest.clone();
 
         // Lazy backfill: create state_dir and workspace for existing agents
         // spawned before this field existed. Private state always lives under
@@ -2214,6 +2261,11 @@ impl OpenFangKernel {
                     String::new()
                 },
                 workspace_path: manifest.workspace.as_ref().map(|p| p.display().to_string()),
+                shared_workspace_path: self
+                    .config
+                    .effective_shared_workspace()
+                    .map(|p| p.display().to_string()),
+                state_dir_path: manifest.state_dir.as_ref().map(|p| p.display().to_string()),
                 soul_md: manifest
                     .state_dir
                     .as_ref()
@@ -2362,6 +2414,7 @@ impl OpenFangKernel {
                 Some(&kernel_clone.browser_ctx),
                 kernel_clone.embedding_driver.as_deref(),
                 manifest.workspace.as_deref(),
+                kernel_clone.config.effective_shared_workspace().as_deref(),
                 Some(&phase_cb),
                 Some(&kernel_clone.media_engine),
                 if kernel_clone.config.tts.enabled {
@@ -2798,6 +2851,11 @@ impl OpenFangKernel {
                     String::new()
                 },
                 workspace_path: manifest.workspace.as_ref().map(|p| p.display().to_string()),
+                shared_workspace_path: self
+                    .config
+                    .effective_shared_workspace()
+                    .map(|p| p.display().to_string()),
+                state_dir_path: manifest.state_dir.as_ref().map(|p| p.display().to_string()),
                 soul_md: manifest
                     .state_dir
                     .as_ref()
@@ -2920,6 +2978,10 @@ impl OpenFangKernel {
             }
         }
 
+        if let Ok(catalog) = self.model_catalog.read() {
+            resolve_placeholder_model(&mut manifest, &catalog);
+        }
+
         let driver = self.resolve_driver(&manifest)?;
 
         // Look up model's actual context window from the catalog
@@ -2954,6 +3016,7 @@ impl OpenFangKernel {
             Some(&self.browser_ctx),
             self.embedding_driver.as_deref(),
             manifest.workspace.as_deref(),
+            self.config.effective_shared_workspace().as_deref(),
             None, // on_phase callback
             Some(&self.media_engine),
             if self.config.tts.enabled {
@@ -3587,8 +3650,12 @@ impl OpenFangKernel {
             ));
         }
 
-        let driver = self.resolve_driver(&entry.manifest)?;
-        let model = entry.manifest.model.model.clone();
+        let mut manifest = entry.manifest.clone();
+        if let Ok(catalog) = self.model_catalog.read() {
+            resolve_placeholder_model(&mut manifest, &catalog);
+        }
+        let driver = self.resolve_driver(&manifest)?;
+        let model = manifest.model.model.clone();
 
         let result = compact_session(driver, &model, &session, &config)
             .await
@@ -6497,13 +6564,23 @@ impl OpenFangKernel {
         // Add filesystem-specific guidance when a filesystem MCP server is connected
         let has_filesystem = servers.keys().any(|s| s.contains("filesystem"));
         if has_filesystem {
-            summary.push_str(
-                "IMPORTANT: For accessing files OUTSIDE your workspace directory, you MUST use \
-                 the MCP filesystem tools (e.g. mcp_filesystem_read_file, mcp_filesystem_list_directory) \
-                 instead of the built-in file_read/file_list/file_write tools, which are restricted to \
-                 the workspace. The MCP filesystem server has been granted access to specific directories \
-                 by the user.",
-            );
+            if let Some(shared) = self.config.effective_shared_workspace() {
+                summary.push_str(&format!(
+                    "IMPORTANT: Your workspace and the shared workspace ({}) are accessed with the \
+                     built-in file_read/file_write/file_list/file_search tools. Use `workspace:` or \
+                     a bare relative path for your workspace and `shared:` for the shared workspace. \
+                     Do not use MCP filesystem tools for those roots. Use MCP filesystem tools only \
+                     for external directories outside both roots that the MCP server was granted.",
+                    shared.display()
+                ));
+            } else {
+                summary.push_str(
+                    "IMPORTANT: Your workspace is accessed with the built-in \
+                     file_read/file_write/file_list/file_search tools. Use those first. \
+                     Use MCP filesystem tools only for paths OUTSIDE your workspace that the \
+                     MCP server was explicitly granted.",
+                );
+            }
         }
         summary
     }
@@ -6732,11 +6809,40 @@ impl OpenFangKernel {
     }
 }
 
-/// Convert a manifest's capability declarations into Capability enums.
+/// Return true when the on-disk manifest has a user-editable field that differs
+/// from the manifest cached in the database.
 ///
-/// If a `profile` is set and the manifest has no explicit tools, the profile's
-/// implied capabilities are used as a base — preserving any non-tool overrides
-/// from the manifest.
+/// IMPORTANT: keep this list in sync with `AgentManifest` fields that users may
+/// legitimately edit in agent.toml. Missing a field means changes to it are
+/// silently ignored until the agent is deleted and recreated.
+fn agent_manifest_differs_from_disk(disk: &AgentManifest, entry: &AgentManifest) -> bool {
+    disk.name != entry.name
+        || disk.description != entry.description
+        || disk.model.system_prompt != entry.model.system_prompt
+        || disk.model.provider != entry.model.provider
+        || disk.model.model != entry.model.model
+        // The profile expands to the effective tool list when
+        // capabilities.tools is empty. Without this comparison, changing only
+        // the profile in agent.toml is silently ignored.
+        || disk.profile != entry.profile
+        || disk.capabilities.tools != entry.capabilities.tools
+        || disk.tool_allowlist != entry.tool_allowlist
+        || disk.tool_blocklist != entry.tool_blocklist
+        || disk.skills != entry.skills
+        || disk.mcp_servers != entry.mcp_servers
+        // Only compare workspace when the TOML explicitly sets one, so the
+        // kernel-assigned default path in the DB is not overwritten for agents
+        // that omit the field (#1087).
+        || disk
+            .workspace
+            .as_ref()
+            .is_some_and(|w| Some(w) != entry.workspace.as_ref())
+        || disk.schedule != entry.schedule
+        || disk.autonomous != entry.autonomous
+        || disk.resources != entry.resources
+        || disk.exec_policy != entry.exec_policy
+}
+
 /// Merge `disk` (manifest read from agent.toml) onto `entry` (manifest in DB),
 /// preserving kernel-assigned defaults that the user didn't write to TOML.
 ///
@@ -7134,7 +7240,11 @@ async fn cron_fan_out_targets(
         Arc::new(KernelCronBridge {
             kernel: kernel.clone(),
         });
-    let engine = crate::cron_delivery::CronDeliveryEngine::new(bridge);
+    // Confine LocalFile fan-out targets underneath the daemon data dir so
+    // agent-configured jobs cannot write outside it.
+    let output_dir = kernel.config.home_dir.join("cron-output");
+    let engine =
+        crate::cron_delivery::CronDeliveryEngine::new(bridge).with_file_output_dir(output_dir);
     let results = engine.deliver(targets, job_name, output).await;
     let total = results.len();
     let failures = results.iter().filter(|r| !r.success).count();
@@ -7404,6 +7514,7 @@ impl KernelHandle for OpenFangKernel {
             Vec::new()
         };
         let one_shot = job_json["one_shot"].as_bool().unwrap_or(false);
+        let enabled = job_json["enabled"].as_bool().unwrap_or(true);
 
         let aid = openfang_types::agent::AgentId(
             uuid::Uuid::parse_str(agent_id).map_err(|e| format!("Invalid agent ID: {e}"))?,
@@ -7417,7 +7528,7 @@ impl KernelHandle for OpenFangKernel {
             action,
             delivery,
             delivery_targets,
-            enabled: true,
+            enabled,
             created_at: chrono::Utc::now(),
             next_run: None,
             last_run: None,
@@ -7466,6 +7577,101 @@ impl KernelHandle for OpenFangKernel {
         }
 
         Ok(())
+    }
+
+    async fn cron_update(&self, job_id: &str, patch: serde_json::Value) -> Result<String, String> {
+        use crate::cron::CronJobPatch;
+        use openfang_types::scheduler::{CronAction, CronDeliveryTarget, CronJobId, CronSchedule};
+
+        let id =
+            CronJobId(uuid::Uuid::parse_str(job_id).map_err(|e| format!("Invalid job ID: {e}"))?);
+
+        // Reject attempts to change immutable ownership (fail loudly rather
+        // than silently ignoring the key).
+        if patch.get("agent_id").is_some() {
+            return Err(
+                "agent_id is immutable: delete and recreate to change ownership".to_string(),
+            );
+        }
+
+        let mut p = CronJobPatch::default();
+        if let Some(name) = patch.get("name").and_then(|v| v.as_str()) {
+            p.name = Some(name.to_string());
+        }
+        if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
+            p.enabled = Some(enabled);
+        }
+        if let Some(sched_val) = patch.get("schedule") {
+            let schedule: CronSchedule = if let Some(s) = sched_val.as_str() {
+                // Preserve the stored timezone when only the expression is
+                // being edited; a full object replaces everything.
+                let tz = self
+                    .cron_scheduler
+                    .get_job(id)
+                    .and_then(|j| match j.schedule {
+                        CronSchedule::Cron { tz, .. } => tz,
+                        _ => None,
+                    });
+                CronSchedule::Cron {
+                    expr: s.to_string(),
+                    tz,
+                }
+            } else {
+                serde_json::from_value(sched_val.clone())
+                    .map_err(|e| format!("Invalid schedule: {e}"))?
+            };
+            p.schedule = Some(schedule);
+        }
+        if let Some(msg) = patch.get("message").and_then(|v| v.as_str()) {
+            // A message edit only makes sense on AgentTurn actions — refuse
+            // to silently convert SystemEvent/WorkflowRun jobs.
+            let existing = self.cron_scheduler.get_job(id);
+            let (model_override, timeout_secs) = match existing.map(|j| j.action) {
+                Some(CronAction::AgentTurn {
+                    model_override,
+                    timeout_secs,
+                    ..
+                }) => (model_override, timeout_secs),
+                Some(_) => return Err("message can only be edited on agent_turn jobs".to_string()),
+                None => return Err(format!("Cron job '{job_id}' not found")),
+            };
+            p.action = Some(CronAction::AgentTurn {
+                message: msg.to_string(),
+                model_override,
+                timeout_secs,
+            });
+        }
+        if let Some(raw_targets) = patch.get("delivery_targets") {
+            let targets = raw_targets
+                .as_array()
+                .ok_or("Invalid delivery_targets: expected an array")?;
+            let parsed: Vec<CronDeliveryTarget> =
+                serde_json::from_value(serde_json::Value::Array(targets.clone()))
+                    .map_err(|e| format!("Invalid delivery_targets: {e}"))?;
+            // Fail fast on metadata-bound webhook targets (delivery rechecks).
+            for t in &parsed {
+                if let CronDeliveryTarget::Webhook { url, .. } = t {
+                    openfang_runtime::web_fetch::check_webhook_url(url)
+                        .map_err(|e| format!("Invalid delivery_targets: {e}"))?;
+                }
+            }
+            p.delivery_targets = Some(parsed);
+        }
+
+        self.cron_scheduler
+            .update_job(id, &p)
+            .map_err(|e| format!("{e}"))?;
+
+        // Persist after updating
+        if let Err(e) = self.cron_scheduler.persist() {
+            tracing::warn!("Failed to persist cron jobs: {e}");
+        }
+
+        Ok(serde_json::json!({
+            "job_id": job_id,
+            "status": "updated"
+        })
+        .to_string())
     }
 
     async fn hand_list(&self) -> Result<Vec<serde_json::Value>, String> {
@@ -7980,6 +8186,25 @@ mod tests {
         assert!(caps.contains(&Capability::ToolInvoke("file_read".to_string())));
         assert!(caps.contains(&Capability::AgentSpawn));
         assert_eq!(caps.len(), 3); // 2 tools + agent_spawn
+    }
+
+    /// A profile change alters the effective tool list when
+    /// `capabilities.tools` is empty, so it must trigger a TOML reload.
+    #[test]
+    fn test_profile_only_change_is_detected() {
+        let entry = AgentManifest::default();
+        let mut disk = entry.clone();
+        disk.profile = Some(ToolProfile::Messaging);
+
+        assert!(agent_manifest_differs_from_disk(&disk, &entry));
+    }
+
+    /// An unchanged manifest must not be treated as edited, or startup would
+    /// rewrite the DB on every boot.
+    #[test]
+    fn test_identical_manifest_is_not_changed() {
+        let entry = AgentManifest::default();
+        assert!(!agent_manifest_differs_from_disk(&entry, &entry));
     }
 
     /// Regression for #1087: when the user edits any field in agent.toml
@@ -9413,5 +9638,64 @@ system_prompt = "You are a test agent."
         let contents = std::fs::read_to_string(user_workspace.path().join("pre-existing.txt"))
             .expect("read pre-existing");
         assert_eq!(contents, "hello", "must not overwrite user files");
+    }
+
+    fn placeholder_manifest(provider: &str, model: &str) -> AgentManifest {
+        AgentManifest {
+            name: "placeholder-test".to_string(),
+            model: ModelConfig {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn placeholder_resolves_lmstudio_model() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("lmstudio", &["google/gemma-4-26b-a4b".to_string()]);
+        let mut manifest = placeholder_manifest("lmstudio", "lmstudio-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "google/gemma-4-26b-a4b");
+    }
+
+    #[test]
+    fn placeholder_resolves_vllm_model() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("vllm", &["Qwen/Qwen3-8B".to_string()]);
+        let mut manifest = placeholder_manifest("vllm", "vllm-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "Qwen/Qwen3-8B");
+    }
+
+    #[test]
+    fn placeholder_leaves_explicit_model_unchanged() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("lmstudio", &["actual-model".to_string()]);
+        let mut manifest = placeholder_manifest("lmstudio", "qwen/qwen3.8-27b");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "qwen/qwen3.8-27b");
+    }
+
+    #[test]
+    fn placeholder_without_discovered_model_stays_unchanged() {
+        let catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        let mut manifest = placeholder_manifest("lmstudio", "lmstudio-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(manifest.model.model, "lmstudio-local");
+    }
+
+    #[test]
+    fn placeholder_ignores_other_providers_models() {
+        let mut catalog = openfang_runtime::model_catalog::ModelCatalog::new();
+        catalog.merge_discovered_models("ollama", &["llama3.2".to_string()]);
+        let mut manifest = placeholder_manifest("lmstudio", "lmstudio-local");
+        resolve_placeholder_model(&mut manifest, &catalog);
+        assert_eq!(
+            manifest.model.model, "lmstudio-local",
+            "a model discovered for another provider must not be used"
+        );
     }
 }

@@ -113,7 +113,15 @@ impl TtsEngine {
         voice_override: Option<&str>,
         format_override: Option<&str>,
     ) -> Result<TtsResult, String> {
-        let api_key = std::env::var("OPENAI_API_KEY").map_err(|_| "OPENAI_API_KEY not set")?;
+        let api_key = std::env::var("OPENAI_API_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        // Local OpenAI-compatible TTS servers often need no key. Only require
+        // the key for the cloud endpoint; a custom openai_base_url is local.
+        if api_key.is_none() && self.openai_base_url.is_none() {
+            return Err("OPENAI_API_KEY not set".into());
+        }
 
         // Apply per-request overrides or fall back to config defaults
         let voice = voice_override.unwrap_or(&self.config.openai.voice);
@@ -131,8 +139,8 @@ impl TtsEngine {
         // the hardcoded provider URL when set, allowing the same OpenAI-compat
         // JSON wire format to be sent to a local TTS service (Lemonade/Kokoro,
         // LM Studio, etc.) instead of the cloud provider. The Authorization
-        // header is still built from `OPENAI_API_KEY`; local services typically
-        // accept any non-empty bearer token. Closes #1051.
+        // header is sent only when `OPENAI_API_KEY` is set; local services such
+        // as Lemonade need no key. Closes #1051.
         let url = self
             .openai_base_url
             .as_deref()
@@ -140,12 +148,15 @@ impl TtsEngine {
             .unwrap_or_else(|| "https://api.openai.com/v1/audio/speech".to_string());
 
         let client = reqwest::Client::new();
-        let response = client
+        let mut request = client
             .post(&url)
-            .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&body)
-            .timeout(std::time::Duration::from_secs(self.config.timeout_secs))
+            .timeout(std::time::Duration::from_secs(self.config.timeout_secs));
+        if let Some(key) = &api_key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = request
             .send()
             .await
             .map_err(|e| format!("OpenAI TTS request failed: {e}"))?;

@@ -144,6 +144,14 @@ async fn start_test_server_with_provider(
             "/api/cron/jobs",
             axum::routing::get(routes::list_cron_jobs).post(routes::create_cron_job),
         )
+        .route(
+            "/api/cron/jobs/{id}",
+            axum::routing::delete(routes::delete_cron_job).put(routes::update_cron_job),
+        )
+        .route(
+            "/api/agents/{id}/output/{filename}",
+            axum::routing::get(routes::serve_agent_output),
+        )
         .layer(axum::middleware::from_fn(middleware::request_logging))
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
@@ -985,6 +993,24 @@ async fn start_test_server_with_auth(api_key: &str) -> TestServer {
             "/api/workflows/{id}/runs",
             axum::routing::get(routes::list_workflow_runs),
         )
+        .route(
+            "/api/cron/jobs",
+            axum::routing::get(routes::list_cron_jobs).post(routes::create_cron_job),
+        )
+        .route(
+            "/api/cron/jobs/{id}",
+            axum::routing::delete(routes::delete_cron_job).put(routes::update_cron_job),
+        )
+        .route(
+            "/api/schedules",
+            axum::routing::get(routes::list_schedules).post(routes::create_schedule),
+        )
+        .route(
+            "/api/schedules/{id}",
+            axum::routing::delete(routes::delete_schedule).put(routes::update_schedule),
+        )
+        .route("/api/auth/login", axum::routing::post(routes::auth_login))
+        .route("/api/auth/check", axum::routing::get(routes::auth_check))
         .route("/api/shutdown", axum::routing::post(routes::shutdown))
         .layer(axum::middleware::from_fn_with_state(
             auth_state,
@@ -1090,6 +1116,84 @@ async fn test_auth_disabled_when_no_key() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_cron_update_rejects_bypass_without_credential() {
+    // Empty key + auth layer: loopback passes the middleware (Bypass) but
+    // the handler must still reject cross-agent cron mutations.
+    let server = start_test_server_with_auth("").await;
+    let client = reqwest::Client::new();
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let resp = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .json(&serde_json::json!({"name": "hijack"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Operator authentication"),
+        "got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_cron_update_accepts_credential() {
+    let server = start_test_server_with_auth("secret-key-123").await;
+    let client = reqwest::Client::new();
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let denied = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .json(&serde_json::json!({"name": "hijack"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+
+    let resp = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .header("authorization", "Bearer secret-key-123")
+        .json(&serde_json::json!({"name": "renamed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "credential should get past auth");
+}
+
+#[tokio::test]
+async fn test_cron_create_rejects_bypass_without_credential() {
+    let server = start_test_server_with_auth("").await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{}/api/cron/jobs", server.base_url))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn test_legacy_schedule_update_rejects_bypass_without_credential() {
+    let server = start_test_server_with_auth("").await;
+    let client = reqwest::Client::new();
+    let job_id = uuid::Uuid::new_v4().to_string();
+
+    let resp = client
+        .put(format!("{}/api/schedules/{}", server.base_url, job_id))
+        .json(&serde_json::json!({"name": "hijack"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
 }
 
 // ---------------------------------------------------------------------------
@@ -1605,6 +1709,194 @@ async fn test_cron_jobs_delivery_targets_roundtrip() {
     assert_eq!(targets[0]["append"], true);
     assert_eq!(targets[1]["type"], "webhook");
     assert_eq!(targets[1]["url"], "http://example.com/pulse");
+}
+
+/// PUT /api/cron/jobs/{id} updates an existing job in place and preserves
+/// ownership.
+#[tokio::test]
+async fn test_cron_job_update_route() {
+    let server = start_test_server().await;
+    let client = reqwest::Client::new();
+    let agent_id = spawn_test_agent(&server).await;
+
+    let resp = client
+        .post(format!("{}/api/cron/jobs", server.base_url))
+        .json(&serde_json::json!({
+            "agent_id": agent_id,
+            "name": "editable-job",
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "morning" },
+            "delivery": { "kind": "none" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = client
+        .get(format!(
+            "{}/api/cron/jobs?agent_id={}",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let job = body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["name"] == "editable-job")
+        .expect("created job must be listed");
+    let job_id = job["id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .put(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .json(&serde_json::json!({
+            "name": "renamed-job",
+            "schedule": "30 8 * * *",
+            "message": "good morning",
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["result"].as_str().unwrap().contains("updated"));
+
+    let resp = client
+        .get(format!(
+            "{}/api/cron/jobs?agent_id={}",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let job = body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == job_id)
+        .expect("updated job must still be listed");
+    assert_eq!(job["name"], "renamed-job");
+    assert_eq!(job["enabled"], false);
+    assert_eq!(job["schedule"]["expr"], "30 8 * * *");
+    assert_eq!(job["action"]["message"], "good morning");
+    assert_eq!(job["agent_id"], agent_id, "ownership must be preserved");
+}
+
+/// Creating a job with `enabled: false` must persist it disabled. The
+/// kernel previously ignored the flag and always inserted the job enabled.
+#[tokio::test]
+async fn test_cron_create_honors_disabled_flag() {
+    let server = start_test_server().await;
+    let client = reqwest::Client::new();
+    let agent_id = spawn_test_agent(&server).await;
+
+    let resp = client
+        .post(format!("{}/api/cron/jobs", server.base_url))
+        .json(&serde_json::json!({
+            "agent_id": agent_id,
+            "name": "created-disabled",
+            "schedule": { "kind": "cron", "expr": "0 0 1 1 *" },
+            "action": { "kind": "agent_turn", "message": "paused" },
+            "delivery": { "kind": "none" },
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = client
+        .get(format!(
+            "{}/api/cron/jobs?agent_id={}",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let job = body["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["name"] == "created-disabled")
+        .expect("created job must be listed");
+    assert_eq!(job["enabled"], false, "enabled: false must be honored");
+    let job_id = job["id"].as_str().unwrap().to_string();
+
+    let resp = client
+        .delete(format!("{}/api/cron/jobs/{}", server.base_url, job_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+/// Generated TTS output is served only from the agent's workspace `output/`
+/// directory, only for audio extensions.
+#[tokio::test]
+async fn test_serve_agent_output() {
+    let server = start_test_server().await;
+    let client = reqwest::Client::new();
+    let agent_id = spawn_test_agent(&server).await;
+    let aid: openfang_types::agent::AgentId = agent_id.parse().unwrap();
+
+    let workspace = server._tmp.path().join("tts-workspace");
+    let output_dir = workspace.join("output");
+    tokio::fs::create_dir_all(&output_dir).await.unwrap();
+    tokio::fs::write(output_dir.join("tts_test.mp3"), b"fake-audio")
+        .await
+        .unwrap();
+    tokio::fs::write(output_dir.join("tts_test.txt"), b"not-audio")
+        .await
+        .unwrap();
+    server
+        .state
+        .kernel
+        .registry
+        .update_workspace(aid, Some(workspace))
+        .unwrap();
+
+    let resp = client
+        .get(format!(
+            "{}/api/agents/{}/output/tts_test.mp3",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/mpeg")
+    );
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"fake-audio");
+
+    let resp = client
+        .get(format!(
+            "{}/api/agents/{}/output/tts_test.txt",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "non-audio extensions must be rejected");
+
+    let resp = client
+        .get(format!(
+            "{}/api/agents/{}/output/missing.mp3",
+            server.base_url, agent_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
 }
 
 // ---------------------------------------------------------------------------

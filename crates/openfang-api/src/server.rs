@@ -289,6 +289,10 @@ pub async fn build_router(
             "/api/agents/{id}/upload",
             axum::routing::post(routes::upload_file),
         )
+        .route(
+            "/api/agents/{id}/output/{filename}",
+            axum::routing::get(routes::serve_agent_output),
+        )
         .route("/api/agents/{id}/ws", axum::routing::get(ws::agent_ws))
         // Upload serving
         .route(
@@ -648,7 +652,7 @@ pub async fn build_router(
         )
         .route(
             "/api/cron/jobs/{id}",
-            axum::routing::delete(routes::delete_cron_job),
+            axum::routing::delete(routes::delete_cron_job).put(routes::update_cron_job),
         )
         .route(
             "/api/cron/jobs/{id}/enable",

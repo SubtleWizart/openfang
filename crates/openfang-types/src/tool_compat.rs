@@ -15,6 +15,7 @@ pub fn map_tool_name(openclaw_name: &str) -> Option<&'static str> {
         "Edit" | "edit" => Some("file_write"),
         "Glob" | "glob" | "list_files" => Some("file_list"),
         "Grep" | "grep" => Some("file_list"),
+        "search_files" | "find_files" => Some("file_search"),
         "Mkdir" | "mkdir" | "make_directory" | "makeDirectory" | "make_dir" | "makedir"
         | "create_dir" | "createDir" | "createDirectory" | "new_directory" | "new_folder"
         | "create_folder" | "createFolder" => Some("create_directory"),
@@ -59,7 +60,9 @@ pub fn is_known_openfang_tool(name: &str) -> bool {
         "file_read"
             | "file_write"
             | "file_list"
+            | "file_search"
             | "create_directory"
+            | "apply_patch"
             | "shell_exec"
             | "web_search"
             | "web_fetch"
@@ -114,6 +117,8 @@ mod tests {
         assert_eq!(map_tool_name("read_file"), Some("file_read"));
         assert_eq!(map_tool_name("write_file"), Some("file_write"));
         assert_eq!(map_tool_name("list_files"), Some("file_list"));
+        assert_eq!(map_tool_name("search_files"), Some("file_search"));
+        assert_eq!(map_tool_name("find_files"), Some("file_search"));
         assert_eq!(map_tool_name("fetch_url"), Some("web_fetch"));
         assert_eq!(map_tool_name("web_fetch"), Some("web_fetch"));
         assert_eq!(map_tool_name("web_search"), Some("web_search"));
@@ -187,12 +192,14 @@ mod tests {
 
     #[test]
     fn test_is_known_openfang_tool() {
-        // All 23 built-in tools + location_get
+        // Built-in tools
         let known = [
             "file_read",
             "file_write",
             "file_list",
+            "file_search",
             "create_directory",
+            "apply_patch",
             "shell_exec",
             "web_search",
             "web_fetch",

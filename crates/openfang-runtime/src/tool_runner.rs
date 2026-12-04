@@ -119,11 +119,13 @@ pub async fn execute_tool(
     browser_ctx: Option<&crate::browser::BrowserManager>,
     allowed_env_vars: Option<&[String]>,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
     media_engine: Option<&crate::media_understanding::MediaEngine>,
     exec_policy: Option<&openfang_types::config::ExecPolicy>,
     tts_engine: Option<&crate::tts::TtsEngine>,
     docker_config: Option<&openfang_types::config::DockerSandboxConfig>,
     process_manager: Option<&crate::process_manager::ProcessManager>,
+    state_dir: Option<&Path>,
 ) -> ToolResult {
     // Normalize the tool name through compat mappings so LLM-hallucinated aliases
     // (e.g. "fs-write" → "file_write") resolve to the canonical OpenFang name.
@@ -202,11 +204,14 @@ pub async fn execute_tool(
     debug!(tool_name, "Executing tool");
     let result = match tool_name {
         // Filesystem tools
-        "file_read" => tool_file_read(input, workspace_root).await,
-        "file_write" => tool_file_write(input, workspace_root).await,
-        "file_list" => tool_file_list(input, workspace_root).await,
-        "create_directory" => tool_create_directory(input, workspace_root).await,
-        "apply_patch" => tool_apply_patch(input, workspace_root).await,
+        "file_read" => tool_file_read(input, workspace_root, shared_root, state_dir).await,
+        "file_write" => tool_file_write(input, workspace_root, shared_root, state_dir).await,
+        "file_list" => tool_file_list(input, workspace_root, shared_root, state_dir).await,
+        "file_search" => tool_file_search(input, workspace_root, shared_root, state_dir).await,
+        "create_directory" => {
+            tool_create_directory(input, workspace_root, shared_root, state_dir).await
+        }
+        "apply_patch" => tool_apply_patch(input, workspace_root, shared_root, state_dir).await,
 
         // Web tools (upgraded: multi-provider search, SSRF-protected fetch)
         "web_fetch" => {
@@ -336,7 +341,9 @@ pub async fn execute_tool(
 
         // TTS/STT tools
         "text_to_speech" => tool_text_to_speech(input, tts_engine, workspace_root).await,
-        "speech_to_text" => tool_speech_to_text(input, media_engine, workspace_root).await,
+        "speech_to_text" => {
+            tool_speech_to_text(input, media_engine, workspace_root, shared_root, state_dir).await
+        }
 
         // Docker sandbox tool
         "docker_exec" => {
@@ -353,9 +360,12 @@ pub async fn execute_tool(
         "cron_create" => tool_cron_create(input, kernel, caller_agent_id).await,
         "cron_list" => tool_cron_list(kernel, caller_agent_id).await,
         "cron_cancel" => tool_cron_cancel(input, kernel).await,
+        "cron_update" => tool_cron_update(input, kernel, caller_agent_id).await,
 
         // Channel send tool (proactive outbound messaging)
-        "channel_send" => tool_channel_send(input, kernel, workspace_root).await,
+        "channel_send" => {
+            tool_channel_send(input, kernel, workspace_root, shared_root, state_dir).await
+        }
 
         // Persistent process tools
         "process_start" => {
@@ -569,22 +579,22 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
         // --- Filesystem tools ---
         ToolDefinition {
             name: "file_read".to_string(),
-            description: "Read the contents of a file. Paths are relative to the agent workspace.".to_string(),
+            description: "Read a text file. Bare paths and `workspace:` paths resolve inside the agent workspace. Use `shared:` for the shared team workspace and `state:` for private agent state. Prefer this over MCP filesystem tools for those locations.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The file path to read" }
+                    "path": { "type": "string", "description": "Path to read. Supports `workspace:`, `shared:`, `state:`, or a bare workspace-relative path." }
                 },
                 "required": ["path"]
             }),
         },
         ToolDefinition {
             name: "file_write".to_string(),
-            description: "Write content to a file. Paths are relative to the agent workspace.".to_string(),
+            description: "Create or overwrite a text file. Bare paths and `workspace:` paths resolve inside the agent workspace. Use `shared:` for the shared team workspace and `state:` for private agent state. Prefer this over MCP filesystem tools for those locations.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The file path to write to" },
+                    "path": { "type": "string", "description": "Path to write. Supports `workspace:`, `shared:`, `state:`, or a bare workspace-relative path." },
                     "content": { "type": "string", "description": "The content to write" }
                 },
                 "required": ["path", "content"]
@@ -592,29 +602,45 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "file_list".to_string(),
-            description: "List files in a directory. Paths are relative to the agent workspace.".to_string(),
+            description: "List files in a directory. Bare paths and `workspace:` paths resolve inside the agent workspace. Use `shared:` for the shared team workspace and `state:` for private agent state. Prefer this over MCP filesystem tools for those locations.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The directory path to list" }
+                    "path": { "type": "string", "description": "Directory to list. Supports `workspace:`, `shared:`, `state:`, or a bare workspace-relative path." }
                 },
                 "required": ["path"]
             }),
         },
         ToolDefinition {
-            name: "create_directory".to_string(),
-            description: "Create a directory (and any missing parent directories) at the given path. Paths are relative to the agent workspace. Idempotent: succeeds if the directory already exists.".to_string(),
+            name: "file_search".to_string(),
+            description: "Search file names and optionally file contents inside the agent workspace, shared workspace, or private state directory. `pattern` is a glob (`*`, `**`, `?`); when it contains no `/` it matches file names at any depth. Set `content` to scan inside text files. Results include the reusable `workspace:`, `shared:`, or `state:` prefix.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The directory path to create" }
+                    "path": { "type": "string", "description": "Directory (or file) to search. Defaults to the workspace root." },
+                    "pattern": { "type": "string", "description": "Glob pattern for file names or relative paths. Default: `*`." },
+                    "content": { "type": "string", "description": "Optional literal text to find inside files (case-insensitive by default)." },
+                    "recursive": { "type": "boolean", "description": "Recurse into subdirectories. Default: true." },
+                    "case_sensitive": { "type": "boolean", "description": "Case-sensitive matching. Default: false." },
+                    "include_hidden": { "type": "boolean", "description": "Include hidden files and directories. Default: false." },
+                    "max_results": { "type": "integer", "description": "Maximum result lines. Default: 100, max: 500." }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "create_directory".to_string(),
+            description: "Create a directory (and any missing parent directories). Supports `workspace:`, `shared:`, `state:`, or a bare workspace-relative path. Idempotent: succeeds if the directory already exists.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Directory to create. Supports `workspace:`, `shared:`, `state:`, or a bare workspace-relative path." }
                 },
                 "required": ["path"]
             }),
         },
         ToolDefinition {
             name: "apply_patch".to_string(),
-            description: "Apply a multi-hunk diff patch to add, update, move, or delete files. Use this for targeted edits instead of full file overwrites.".to_string(),
+            description: "Apply a multi-hunk diff patch to add, update, move, or delete files. Paths inside the patch support `workspace:`, `shared:`, and `state:` prefixes. Use this for targeted edits instead of full file overwrites.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1104,6 +1130,31 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
                 "required": ["job_id"]
             }),
         },
+        ToolDefinition {
+            name: "cron_update".to_string(),
+            description: "Update an existing scheduled/cron job. Provide the job_id plus any subset of fields to change: name, schedule (cron expression or {\"kind\":\"cron\",\"expr\":\"0 */6 * * *\"}), message (the prompt sent to the agent), enabled (true/false), or delivery_targets. Unchanged fields are preserved; the owning agent cannot be changed.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "The UUID of the cron job to update" },
+                    "name": { "type": "string", "description": "New job name (max 128 chars, alphanumeric + spaces/hyphens/underscores)" },
+                    "schedule": {
+                        "oneOf": [
+                            { "type": "string", "description": "Cron expression, e.g. '0 9 * * 1-5'" },
+                            { "type": "object", "description": "Schedule object: {\"kind\":\"cron\",\"expr\":\"0 */6 * * *\"} or {\"kind\":\"every\",\"every_secs\":300}" }
+                        ],
+                        "description": "New schedule (cron expression string or schedule object)"
+                    },
+                    "message": { "type": "string", "description": "New message sent to the agent when the job fires" },
+                    "enabled": { "type": "boolean", "description": "Enable or disable the job" },
+                    "delivery_targets": {
+                        "type": "array",
+                        "description": "Replace the fan-out delivery targets. Each: {\"type\":\"channel\",\"channel_type\":\"telegram\",\"recipient\":\"...\"} or {\"type\":\"webhook\",\"url\":\"...\"} or {\"type\":\"local_file\",\"path\":\"...\",\"append\":true}"
+                    }
+                },
+                "required": ["job_id"]
+            }),
+        },
         // --- Channel send tool (proactive outbound messaging) ---
         ToolDefinition {
             name: "channel_send".to_string(),
@@ -1366,22 +1417,53 @@ fn validate_path(path: &str) -> Result<&str, String> {
     Ok(path)
 }
 
+/// Strip a known logical path prefix (`workspace:`, `shared:`, `state:`).
+///
+/// Used only when no workspace root is available (for example in standalone
+/// tool tests). Unknown text before a colon is preserved as part of the path.
+fn strip_known_path_prefix(path: &str) -> &str {
+    for prefix in ["workspace:", "shared:", "state:"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    path
+}
+
 /// Resolve a file path through the workspace sandbox (if available) or legacy validation.
-fn resolve_file_path(raw_path: &str, workspace_root: Option<&Path>) -> Result<PathBuf, String> {
+fn resolve_file_path(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     if let Some(root) = workspace_root {
-        crate::workspace_sandbox::resolve_sandbox_path(raw_path, root)
+        let (inner, resolved_root, kind) =
+            crate::workspace_sandbox::resolve_prefix_root(raw_path, root, shared_root, state_dir)?;
+        // Bare workspace paths may also address the shared root by absolute
+        // path for backward compatibility. Explicit `shared:` and `state:`
+        // paths stay confined to their own root.
+        let secondary_shared = if kind == crate::workspace_sandbox::PathRoot::Workspace {
+            shared_root
+        } else {
+            None
+        };
+        crate::workspace_sandbox::resolve_sandbox_path(&inner, &resolved_root, secondary_shared)
     } else {
-        let _ = validate_path(raw_path)?;
-        Ok(PathBuf::from(raw_path))
+        let stripped = strip_known_path_prefix(raw_path);
+        let _ = validate_path(stripped)?;
+        Ok(PathBuf::from(stripped))
     }
 }
 
 async fn tool_file_read(
     input: &serde_json::Value,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
-    let resolved = resolve_file_path(raw_path, workspace_root)?;
+    let resolved = resolve_file_path(raw_path, workspace_root, shared_root, state_dir)?;
     tokio::fs::read_to_string(&resolved)
         .await
         .map_err(|e| format!("Failed to read file: {e}"))
@@ -1390,9 +1472,11 @@ async fn tool_file_read(
 async fn tool_file_write(
     input: &serde_json::Value,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
-    let resolved = resolve_file_path(raw_path, workspace_root)?;
+    let resolved = resolve_file_path(raw_path, workspace_root, shared_root, state_dir)?;
     let content = input["content"]
         .as_str()
         .ok_or("Missing 'content' parameter")?;
@@ -1418,15 +1502,25 @@ async fn tool_file_write(
 fn resolve_directory_path_for_create(
     raw_path: &str,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
     // Reject `..` components regardless of workspace.
     let _ = validate_path(raw_path)?;
 
-    let Some(root) = workspace_root else {
-        return Ok(PathBuf::from(raw_path));
+    let Some(workspace) = workspace_root else {
+        return Ok(PathBuf::from(strip_known_path_prefix(raw_path)));
     };
 
-    let path = Path::new(raw_path);
+    let (inner, root, kind) =
+        crate::workspace_sandbox::resolve_prefix_root(raw_path, workspace, shared_root, state_dir)?;
+    let secondary_shared = if kind == crate::workspace_sandbox::PathRoot::Workspace {
+        shared_root
+    } else {
+        None
+    };
+
+    let path = Path::new(&inner);
     let candidate = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1437,50 +1531,36 @@ fn resolve_directory_path_for_create(
         .canonicalize()
         .map_err(|e| format!("Failed to resolve workspace root: {e}"))?;
 
-    // Walk up to find the nearest existing ancestor, canonicalize it, then
-    // re-append the missing tail.
-    let mut existing: PathBuf = candidate.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let parent = match existing.parent() {
-            Some(p) => p.to_path_buf(),
-            None => return Err("Invalid path: no existing ancestor".to_string()),
-        };
-        let name = match existing.file_name() {
-            Some(n) => n.to_os_string(),
-            None => return Err("Invalid path: no filename component".to_string()),
-        };
-        tail.push(name);
-        existing = parent;
+    let resolved = crate::workspace_sandbox::canonicalize_allow_missing(&candidate)?;
+
+    if resolved.starts_with(&canon_root) {
+        return Ok(resolved);
+    }
+    if let Some(shared) = secondary_shared {
+        if let Ok(canon_shared) = shared.canonicalize() {
+            if resolved.starts_with(&canon_shared) {
+                return Ok(resolved);
+            }
+        }
     }
 
-    let canon_existing = existing
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve ancestor directory: {e}"))?;
-
-    let mut resolved = canon_existing;
-    for segment in tail.into_iter().rev() {
-        resolved.push(segment);
-    }
-
-    if !resolved.starts_with(&canon_root) {
-        return Err(format!(
-            "Access denied: path '{raw_path}' resolves outside workspace"
-        ));
-    }
-
-    Ok(resolved)
+    Err(format!(
+        "Access denied: path '{raw_path}' resolves outside the allowed roots"
+    ))
 }
 
 async fn tool_create_directory(
     input: &serde_json::Value,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
     if raw_path.is_empty() {
         return Err("'path' parameter is empty".to_string());
     }
-    let resolved = resolve_directory_path_for_create(raw_path, workspace_root)?;
+    let resolved =
+        resolve_directory_path_for_create(raw_path, workspace_root, shared_root, state_dir)?;
     tokio::fs::create_dir_all(&resolved)
         .await
         .map_err(|e| format!("Failed to create directory: {e}"))?;
@@ -1490,9 +1570,11 @@ async fn tool_create_directory(
 async fn tool_file_list(
     input: &serde_json::Value,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
-    let resolved = resolve_file_path(raw_path, workspace_root)?;
+    let resolved = resolve_file_path(raw_path, workspace_root, shared_root, state_dir)?;
     let mut entries = tokio::fs::read_dir(&resolved)
         .await
         .map_err(|e| format!("Failed to list directory: {e}"))?;
@@ -1514,6 +1596,77 @@ async fn tool_file_list(
     Ok(files.join("\n"))
 }
 
+/// Pick the logical prefix used when reporting search results.
+fn search_display_prefix(
+    raw_path: &str,
+    resolved: &Path,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> String {
+    if raw_path.starts_with("shared:") {
+        return "shared:".to_string();
+    }
+    if raw_path.starts_with("state:") {
+        return "state:".to_string();
+    }
+    if raw_path.starts_with("workspace:") {
+        return "workspace:".to_string();
+    }
+
+    let canon_resolved = resolved.canonicalize().ok();
+    if let (Some(canon), Some(root)) = (
+        canon_resolved.as_ref(),
+        workspace_root.and_then(|r| r.canonicalize().ok()),
+    ) {
+        if canon.starts_with(&root) {
+            return "workspace:".to_string();
+        }
+    }
+    if let (Some(canon), Some(root)) = (
+        canon_resolved.as_ref(),
+        shared_root.and_then(|r| r.canonicalize().ok()),
+    ) {
+        if canon.starts_with(&root) {
+            return "shared:".to_string();
+        }
+    }
+    if let (Some(canon), Some(root)) = (
+        canon_resolved.as_ref(),
+        state_dir.and_then(|r| r.canonicalize().ok()),
+    ) {
+        if canon.starts_with(&root) {
+            return "state:".to_string();
+        }
+    }
+    "workspace:".to_string()
+}
+
+async fn tool_file_search(
+    input: &serde_json::Value,
+    workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<String, String> {
+    let raw_path = input["path"].as_str().unwrap_or(".");
+    let resolved = resolve_file_path(raw_path, workspace_root, shared_root, state_dir)?;
+    let display_prefix =
+        search_display_prefix(raw_path, &resolved, workspace_root, shared_root, state_dir);
+    let params = crate::file_search::SearchParams {
+        pattern: input["pattern"].as_str().unwrap_or("*").to_string(),
+        content: input["content"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        recursive: input["recursive"].as_bool().unwrap_or(true),
+        case_sensitive: input["case_sensitive"].as_bool().unwrap_or(false),
+        include_hidden: input["include_hidden"].as_bool().unwrap_or(false),
+        max_results: input["max_results"].as_u64().unwrap_or(100).min(500) as usize,
+        display_prefix,
+    };
+    crate::file_search::search(&resolved, params).await
+}
+
 // ---------------------------------------------------------------------------
 // Patch tool
 // ---------------------------------------------------------------------------
@@ -1521,11 +1674,13 @@ async fn tool_file_list(
 async fn tool_apply_patch(
     input: &serde_json::Value,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let patch_str = input["patch"].as_str().ok_or("Missing 'patch' parameter")?;
     let root = workspace_root.ok_or("apply_patch requires a workspace root")?;
     let ops = crate::apply_patch::parse_patch(patch_str)?;
-    let result = crate::apply_patch::apply_patch(&ops, root).await;
+    let result = crate::apply_patch::apply_patch(&ops, root, shared_root, state_dir).await;
     if result.is_ok() {
         Ok(result.summary())
     } else {
@@ -2456,6 +2611,47 @@ async fn tool_cron_cancel(
     Ok(format!("Cron job '{job_id}' cancelled."))
 }
 
+async fn tool_cron_update(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+    caller_agent_id: Option<&str>,
+) -> Result<String, String> {
+    let kh = require_kernel(kernel)?;
+    let agent_id = caller_agent_id.ok_or("Agent ID required for cron_update")?;
+    let job_id = input["job_id"]
+        .as_str()
+        .ok_or("Missing 'job_id' parameter")?;
+
+    // Ownership check: the caller may only edit its own jobs.
+    let owned = kh.cron_list(agent_id).await?;
+    if !owned.iter().any(|j| j["id"].as_str() == Some(job_id)) {
+        return Err(format!("Cron job '{job_id}' not found for this agent"));
+    }
+
+    // Build the patch from whatever subset of fields was provided.
+    // Explicit nulls are skipped (they would otherwise be dead keys that
+    // only produce a confusing "No fields to update" error downstream).
+    let mut patch = serde_json::json!({});
+    for key in ["name", "schedule", "message", "enabled", "delivery_targets"] {
+        if let Some(v) = input.get(key) {
+            if !v.is_null() {
+                patch[key] = v.clone();
+            }
+        }
+    }
+    if patch.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        return Err(
+            "No fields to update. Provide at least one of: name, schedule, message, enabled, delivery_targets"
+                .to_string(),
+        );
+    }
+
+    let result = kh.cron_update(job_id, patch).await?;
+    let parsed: serde_json::Value = serde_json::from_str(&result).unwrap_or_default();
+    let status = parsed["status"].as_str().unwrap_or("updated");
+    Ok(format!("Cron job '{job_id}' {status}."))
+}
+
 // ---------------------------------------------------------------------------
 // Channel send tool (proactive outbound messaging via configured adapters)
 // ---------------------------------------------------------------------------
@@ -2464,6 +2660,8 @@ async fn tool_channel_send(
     input: &serde_json::Value,
     kernel: Option<&Arc<dyn KernelHandle>>,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let kh = require_kernel(kernel)?;
 
@@ -2520,7 +2718,7 @@ async fn tool_channel_send(
 
     // Local file attachment: read from disk and send as FileData
     if let Some(raw_path) = file_path {
-        let resolved = resolve_file_path(raw_path, workspace_root)?;
+        let resolved = resolve_file_path(raw_path, workspace_root, shared_root, state_dir)?;
         let data = tokio::fs::read(&resolved)
             .await
             .map_err(|e| format!("Failed to read file '{}': {e}", resolved.display()))?;
@@ -3218,12 +3416,14 @@ async fn tool_speech_to_text(
     input: &serde_json::Value,
     media_engine: Option<&crate::media_understanding::MediaEngine>,
     workspace_root: Option<&Path>,
+    shared_root: Option<&Path>,
+    state_dir: Option<&Path>,
 ) -> Result<String, String> {
     let engine = media_engine.ok_or("Media engine not available for speech-to-text")?;
     let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
     let _language = input["language"].as_str();
 
-    let resolved = resolve_file_path(raw_path, workspace_root)?;
+    let resolved = resolve_file_path(raw_path, workspace_root, shared_root, state_dir)?;
 
     // Read the audio file
     let data = tokio::fs::read(&resolved)
@@ -3740,6 +3940,37 @@ async fn tool_skill_execute(
 mod tests {
     use super::*;
 
+    async fn run_tool_with_roots(
+        name: &str,
+        input: serde_json::Value,
+        workspace: &Path,
+        shared: Option<&Path>,
+        state: Option<&Path>,
+    ) -> openfang_types::tool::ToolResult {
+        execute_tool(
+            "test-id",
+            name,
+            &input,
+            None, // kernel
+            None, // allowed_tools
+            None, // caller_agent_id
+            None, // skill_registry
+            None, // mcp_connections
+            None, // web_ctx
+            None, // browser_ctx
+            None, // allowed_env_vars
+            Some(workspace),
+            shared,
+            None, // media_engine
+            None, // exec_policy
+            None, // tts_engine
+            None, // docker_config
+            None, // process_manager
+            state,
+        )
+        .await
+    }
+
     #[test]
     fn test_builtin_tool_definitions() {
         let tools = builtin_tool_definitions();
@@ -3753,6 +3984,7 @@ mod tests {
         assert!(names.contains(&"file_read"));
         assert!(names.contains(&"file_write"));
         assert!(names.contains(&"file_list"));
+        assert!(names.contains(&"file_search"));
         assert!(names.contains(&"create_directory"));
         assert!(names.contains(&"shell_exec"));
         assert!(names.contains(&"agent_send"));
@@ -3792,10 +4024,11 @@ mod tests {
         assert!(names.contains(&"media_describe"));
         assert!(names.contains(&"media_transcribe"));
         assert!(names.contains(&"image_generate"));
-        // 3 cron tools
+        // 4 cron tools
         assert!(names.contains(&"cron_create"));
         assert!(names.contains(&"cron_list"));
         assert!(names.contains(&"cron_cancel"));
+        assert!(names.contains(&"cron_update"));
         // 1 channel send tool
         assert!(names.contains(&"channel_send"));
         // 4 hand tools
@@ -3920,11 +4153,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(
@@ -3949,11 +4184,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -3975,11 +4212,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4001,11 +4240,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4016,7 +4257,13 @@ mod tests {
     async fn test_create_directory_creates_nested() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
-        let result = tool_create_directory(&serde_json::json!({"path": "a/b/c"}), Some(root)).await;
+        let result = tool_create_directory(
+            &serde_json::json!({"path": "a/b/c"}),
+            Some(root),
+            None,
+            None,
+        )
+        .await;
         assert!(result.is_ok(), "Expected Ok, got: {:?}", result);
         let expected = root.join("a").join("b").join("c");
         assert!(
@@ -4031,16 +4278,28 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
         // First create
-        let r1 = tool_create_directory(&serde_json::json!({"path": "data/logs"}), Some(root)).await;
+        let r1 = tool_create_directory(
+            &serde_json::json!({"path": "data/logs"}),
+            Some(root),
+            None,
+            None,
+        )
+        .await;
         assert!(r1.is_ok());
         // Second create on existing dir should also succeed
-        let r2 = tool_create_directory(&serde_json::json!({"path": "data/logs"}), Some(root)).await;
+        let r2 = tool_create_directory(
+            &serde_json::json!({"path": "data/logs"}),
+            Some(root),
+            None,
+            None,
+        )
+        .await;
         assert!(r2.is_ok(), "Expected idempotent success, got: {:?}", r2);
     }
 
     #[tokio::test]
     async fn test_create_directory_missing_path_param() {
-        let result = tool_create_directory(&serde_json::json!({}), None).await;
+        let result = tool_create_directory(&serde_json::json!({}), None, None, None).await;
         assert!(result.is_err());
         let msg = result.unwrap_err();
         assert!(msg.contains("Missing 'path'"), "got: {msg}");
@@ -4063,11 +4322,13 @@ mod tests {
             None,                 // browser_ctx
             None,                 // allowed_env_vars
             Some(root.as_path()), // workspace_root
+            None,                 // shared_root
             None,                 // media_engine
             None,                 // exec_policy
             None,                 // tts_engine
             None,                 // docker_config
             None,                 // process_manager
+            None,                 // state_dir
         )
         .await;
         assert!(
@@ -4076,6 +4337,119 @@ mod tests {
             result.content
         );
         assert!(root.join("nested").join("folder").is_dir());
+    }
+
+    #[tokio::test]
+    async fn test_shared_and_state_workspace_routing() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+
+        let write = run_tool_with_roots(
+            "file_write",
+            serde_json::json!({"path": "shared:Projects/plan.md", "content": "roadmap item"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!write.is_error, "write failed: {}", write.content);
+        assert!(shared.path().join("Projects/plan.md").is_file());
+
+        let read = run_tool_with_roots(
+            "file_read",
+            serde_json::json!({"path": "shared:Projects/plan.md"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!read.is_error, "read failed: {}", read.content);
+        assert_eq!(read.content, "roadmap item");
+
+        let list = run_tool_with_roots(
+            "file_list",
+            serde_json::json!({"path": "shared:Projects"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!list.is_error, "list failed: {}", list.content);
+        assert!(list.content.contains("plan.md"));
+
+        let search = run_tool_with_roots(
+            "file_search",
+            serde_json::json!({"path": "shared:", "pattern": "*.md", "content": "roadmap"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!search.is_error, "search failed: {}", search.content);
+        assert!(
+            search
+                .content
+                .contains("shared:Projects/plan.md:1: roadmap item"),
+            "unexpected search output: {}",
+            search.content
+        );
+
+        let state_write = run_tool_with_roots(
+            "file_write",
+            serde_json::json!({"path": "state:memory/today.md", "content": "private"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(
+            !state_write.is_error,
+            "state write failed: {}",
+            state_write.content
+        );
+        assert!(state.path().join("memory/today.md").is_file());
+    }
+
+    #[tokio::test]
+    async fn test_shared_path_cannot_escape_sandbox() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+
+        let result = run_tool_with_roots(
+            "file_read",
+            serde_json::json!({"path": "shared:../../etc/passwd"}),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(result.is_error, "expected sandbox error");
+        assert!(result.content.contains("traversal") || result.content.contains("Access denied"));
+    }
+
+    #[tokio::test]
+    async fn test_apply_patch_shared_workspace() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+
+        let result = run_tool_with_roots(
+            "apply_patch",
+            serde_json::json!({
+                "patch": "*** Begin Patch\n*** Add File: shared:notes/hello.md\n+hello\n*** End Patch"
+            }),
+            workspace.path(),
+            Some(shared.path()),
+            Some(state.path()),
+        )
+        .await;
+        assert!(!result.is_error, "patch failed: {}", result.content);
+        assert_eq!(
+            std::fs::read_to_string(shared.path().join("notes/hello.md")).unwrap(),
+            "hello"
+        );
     }
 
     #[tokio::test]
@@ -4093,11 +4467,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4119,11 +4495,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         // web_search now attempts a real fetch; may succeed or fail depending on network
@@ -4145,11 +4523,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4171,11 +4551,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4198,11 +4580,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4229,11 +4613,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         // Should fail for file-not-found, NOT for permission denied
@@ -4274,11 +4660,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         // Should NOT be the capability-enforcement "Permission denied" — it should
@@ -4309,11 +4697,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4478,11 +4868,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4523,11 +4915,13 @@ mod tests {
             None,
             None,
             None,
+            None, // shared_root
             None, // media_engine
             None, // exec_policy
             None, // tts_engine
             None, // docker_config
             None, // process_manager
+            None, // state_dir
         )
         .await;
         assert!(result.is_error);
@@ -4785,6 +5179,7 @@ mod tests {
     struct FakeKernelHandle {
         created: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
         cancelled: std::sync::Mutex<Vec<String>>,
+        updated: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
         jobs: std::sync::Mutex<Vec<serde_json::Value>>,
     }
 
@@ -4793,6 +5188,7 @@ mod tests {
             Self {
                 created: std::sync::Mutex::new(Vec::new()),
                 cancelled: std::sync::Mutex::new(Vec::new()),
+                updated: std::sync::Mutex::new(Vec::new()),
                 jobs: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -4890,13 +5286,32 @@ mod tests {
             Ok(resp.to_string())
         }
 
-        async fn cron_list(&self, _agent_id: &str) -> Result<Vec<serde_json::Value>, String> {
-            Ok(self.jobs.lock().unwrap().clone())
+        async fn cron_list(&self, agent_id: &str) -> Result<Vec<serde_json::Value>, String> {
+            Ok(self
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|j| j["agent_id"].as_str() == Some(agent_id))
+                .cloned()
+                .collect())
         }
 
         async fn cron_cancel(&self, job_id: &str) -> Result<(), String> {
             self.cancelled.lock().unwrap().push(job_id.to_string());
             Ok(())
+        }
+
+        async fn cron_update(
+            &self,
+            job_id: &str,
+            patch: serde_json::Value,
+        ) -> Result<String, String> {
+            self.updated
+                .lock()
+                .unwrap()
+                .push((job_id.to_string(), patch));
+            Ok(serde_json::json!({ "status": "updated" }).to_string())
         }
     }
 
@@ -5010,5 +5425,88 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_lowercase().contains("kernel"));
+    }
+
+    #[tokio::test]
+    async fn test_cron_update_edits_owned_job() {
+        let job = serde_json::json!({
+            "id": "job-1",
+            "name": "demo",
+            "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "hello" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "agent_id": "aaa",
+        });
+        let fake = Arc::new(FakeKernelHandle::new().with_job(job));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+
+        let input = serde_json::json!({
+            "job_id": "job-1",
+            "name": "renamed",
+            "schedule": "0 8 * * *",
+            "message": "good morning",
+        });
+        let out = tool_cron_update(&input, Some(&handle), Some("aaa"))
+            .await
+            .expect("cron_update should succeed");
+        assert!(out.contains("job-1"));
+        assert!(out.contains("updated"));
+
+        let updated = fake.updated.lock().unwrap();
+        assert_eq!(updated.len(), 1, "cron_update must be called exactly once");
+        assert_eq!(updated[0].0, "job-1");
+        assert_eq!(updated[0].1["name"], "renamed");
+        assert_eq!(updated[0].1["message"], "good morning");
+        assert_eq!(updated[0].1["schedule"], "0 8 * * *");
+    }
+
+    #[tokio::test]
+    async fn test_cron_update_rejects_foreign_job() {
+        let job = serde_json::json!({
+            "id": "job-9",
+            "name": "other",
+            "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "hello" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "agent_id": "someone-else",
+        });
+        let fake = Arc::new(FakeKernelHandle::new().with_job(job));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+
+        let err = tool_cron_update(
+            &serde_json::json!({"job_id": "job-9", "name": "hijack"}),
+            Some(&handle),
+            Some("aaa"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("not found"), "got: {err}");
+        assert!(fake.updated.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_cron_update_rejects_empty_patch() {
+        let job = serde_json::json!({
+            "id": "job-1",
+            "name": "demo",
+            "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "action": { "kind": "agent_turn", "message": "hello" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "agent_id": "aaa",
+        });
+        let fake = Arc::new(FakeKernelHandle::new().with_job(job));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+
+        let err = tool_cron_update(
+            &serde_json::json!({"job_id": "job-1"}),
+            Some(&handle),
+            Some("aaa"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("No fields to update"));
     }
 }

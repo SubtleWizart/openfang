@@ -119,7 +119,7 @@ impl MediaEngine {
         };
         let filename = format!("audio.{}", ext);
 
-        let model = default_audio_model(provider);
+        let model = effective_audio_model(&self.config, provider);
 
         // Build API request.
         //
@@ -142,7 +142,7 @@ impl MediaEngine {
                     });
                 (
                     url,
-                    std::env::var("GROQ_API_KEY").map_err(|_| "GROQ_API_KEY not set")?,
+                    Some(std::env::var("GROQ_API_KEY").map_err(|_| "GROQ_API_KEY not set")?),
                 )
             }
             "openai" => {
@@ -154,10 +154,17 @@ impl MediaEngine {
                     .unwrap_or_else(|| {
                         "https://api.openai.com/v1/audio/transcriptions".to_string()
                     });
-                (
-                    url,
-                    std::env::var("OPENAI_API_KEY").map_err(|_| "OPENAI_API_KEY not set")?,
-                )
+                let key = std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
+                // Local OpenAI-compatible servers (Lemonade, speaches, etc.)
+                // often need no key. Only require the key for the cloud
+                // endpoint; a custom audio_base_url is treated as local.
+                if key.is_none() && self.config.audio_base_url.is_none() {
+                    return Err("OPENAI_API_KEY not set".into());
+                }
+                (url, key)
             }
             other => return Err(format!("Unsupported audio provider: {}", other)),
         };
@@ -175,11 +182,14 @@ impl MediaEngine {
             .text("response_format", "text");
 
         let client = reqwest::Client::new();
-        let resp = client
+        let mut request = client
             .post(&api_url)
-            .bearer_auth(&api_key)
             .multipart(form)
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(std::time::Duration::from_secs(60));
+        if let Some(key) = &api_key {
+            request = request.bearer_auth(key);
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| format!("Transcription request failed: {}", e))?;
@@ -414,8 +424,20 @@ fn default_vision_model(provider: &str) -> &str {
     }
 }
 
+/// Resolve the transcription model: an explicit `[media] audio_model` wins,
+/// otherwise use the provider's default.
+fn effective_audio_model<'a>(
+    config: &'a openfang_types::media::MediaConfig,
+    provider: &str,
+) -> &'a str {
+    config
+        .audio_model
+        .as_deref()
+        .unwrap_or_else(|| default_audio_model(provider))
+}
+
 /// Get the default audio model for a provider.
-fn default_audio_model(provider: &str) -> &str {
+fn default_audio_model(provider: &str) -> &'static str {
     match provider {
         "parakeet-mlx" => "mlx-community/parakeet-tdt-0.6b-v3",
         "groq" => "whisper-large-v3-turbo",
@@ -606,6 +628,21 @@ mod tests {
     fn test_default_audio_models() {
         assert_eq!(default_audio_model("groq"), "whisper-large-v3-turbo");
         assert_eq!(default_audio_model("openai"), "whisper-1");
+    }
+
+    #[test]
+    fn test_audio_model_override() {
+        let config = openfang_types::media::MediaConfig::default();
+        assert_eq!(effective_audio_model(&config, "openai"), "whisper-1");
+
+        let config = openfang_types::media::MediaConfig {
+            audio_model: Some("Whisper-Large-v3-Turbo".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_audio_model(&config, "openai"),
+            "Whisper-Large-v3-Turbo"
+        );
     }
 
     #[tokio::test]

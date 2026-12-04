@@ -1775,6 +1775,12 @@ Switch an agent's LLM model at runtime.
 
 Manage recurring and one-shot scheduled jobs. Jobs can trigger agent turns, system events, or workflow runs on a schedule.
 
+Cron **mutations** (create, update, delete, enable/disable, and manual run)
+require operator authentication: a valid API key or a logged-in dashboard
+session. Read-only `GET` endpoints remain public. A loopback request without
+a credential is not sufficient. This applies to both `/api/cron/jobs*` and the
+legacy `/api/schedules*` mutations.
+
 ### GET /api/cron/jobs
 
 List all cron jobs. Optionally filter by agent with `?agent_id=<uuid>`.
@@ -1840,6 +1846,40 @@ Create a new cron job.
   "result": "{\"job_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"status\":\"created\"}"
 }
 ```
+
+### PUT /api/cron/jobs/{id}
+
+Update an existing cron job in place. Send any subset of `name`, `schedule`,
+`message`, `enabled`, and `delivery_targets`; omitted fields are preserved.
+
+`schedule` accepts a cron expression string (for example `"0 9 * * 1-5"`) or a
+schedule object such as `{"kind":"cron","expr":"0 */6 * * *"}`. `message` is
+only valid for `agent_turn` jobs. Ownership (`agent_id`) is immutable; send
+`agent_id` to get a `400`.
+
+**Request Body**:
+
+```json
+{
+  "name": "daily-report-renamed",
+  "schedule": "30 8 * * 1-5",
+  "message": "Generate the weekday report",
+  "enabled": true,
+  "delivery_targets": [
+    { "type": "channel", "channel_type": "slack", "recipient": "#reports" }
+  ]
+}
+```
+
+**Response** `200 OK`:
+
+```json
+{
+  "result": "{\"job_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"status\":\"updated\"}"
+}
+```
+
+Unknown job IDs return `404`; invalid fields or delivery targets return `400`.
 
 ### DELETE /api/cron/jobs/{id}
 

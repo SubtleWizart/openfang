@@ -23,6 +23,13 @@ decay_rate = 0.05                         # Memory confidence decay rate
 listen_addr = "127.0.0.1:4200"           # OFP listen address
 # shared_secret = ""                      # Required for P2P authentication
 
+# Shared team workspace — accessible by all agents through the built-in file tools.
+# Use `shared:relative/path` in file_read/file_write/file_list/file_search/apply_patch.
+# Use `workspace:` or a bare relative path for the per-agent workspace, and
+# `state:` for private agent state. Prefer these built-in tools over MCP
+# filesystem tools for these roots.
+# shared_workspace = "~/.openfang/workspaces/shared"
+
 # Tool execution timeouts (seconds). Set a value to 0 to disable that timeout.
 # The OPENFANG_TOOL_TIMEOUT_SECS and OPENFANG_AGENT_TOOL_TIMEOUT_SECS env vars
 # take precedence over these values.
@@ -30,6 +37,23 @@ listen_addr = "127.0.0.1:4200"           # OFP listen address
 default_secs = 120                        # Regular tools (browser, shell, file ops)
 agent_secs = 600                          # Inter-agent tools (agent_send, agent_spawn)
                                           # Raise for slow local inference (e.g. 7200)
+
+# Local TTS/STT via an OpenAI-compatible server (Lemonade example).
+# No API key is needed for a local custom base URL; a key is sent only when set.
+# [tts]
+# enabled = true
+# provider = "openai"
+#
+# [tts.openai]
+# model = "kokoro-v1"                     # Lemonade TTS model
+# voice = "coral"
+# format = "mp3"
+#
+# [media]
+# audio_provider = "openai"
+# audio_base_url = "http://127.0.0.1:13305/api"
+# tts_openai_base_url = "http://127.0.0.1:13305/api"
+# audio_model = "Whisper-Large-v3-Turbo"  # override provider default
 
 # Session compaction (LLM-based context management)
 # [compaction]

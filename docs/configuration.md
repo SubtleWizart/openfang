@@ -15,6 +15,7 @@ Complete reference for `config.toml`, covering every configurable field in the O
   - [\[default\_model\]](#default_model)
   - [\[memory\]](#memory)
   - [\[network\]](#network)
+  - [Shared Workspace](#shared-workspace)
   - [\[tool\_timeouts\]](#tool_timeouts)
   - [\[web\]](#web)
   - [\[channels\]](#channels)
@@ -247,6 +248,7 @@ These fields sit at the root of `config.toml` (not inside any `[section]`).
 | `mode` | string | `"default"` | Kernel operating mode. See below. |
 | `language` | string | `"en"` | Language/locale code for CLI output and system messages. |
 | `usage_footer` | string | `"full"` | Controls usage info appended to responses. See below. |
+| `shared_workspace` | path | unset | Shared team workspace accessible to all agents through the built-in file tools. See [Shared Workspace](#shared-workspace). |
 
 **`mode` values:**
 
@@ -386,6 +388,40 @@ shared_secret = "my-cluster-secret"
 
 ---
 
+### Shared Workspace
+
+`shared_workspace` gives every agent a common directory for collaboration. It is a top-level field, not a section:
+
+```toml
+shared_workspace = "~/.openfang/workspaces/shared"
+```
+
+OpenFang creates the directory at startup if it does not exist.
+
+The built-in file tools understand three logical roots:
+
+| Prefix | Root | Example |
+|--------|------|---------|
+| `workspace:` or no prefix | Per-agent workspace | `workspace:notes/todo.md` |
+| `shared:` | Shared team workspace | `shared:Projects/plan.md` |
+| `state:` | Private per-agent state | `state:memory/today.md` |
+
+This applies to `file_read`, `file_write`, `file_list`, `file_search`, `create_directory`, `apply_patch`, channel attachments, and speech-to-text input.
+
+```json
+{"path": "shared:Projects/plan.md"}
+{"path": "shared:", "pattern": "*.md", "content": "roadmap"}
+{"path": "state:", "pattern": "*.md"}
+```
+
+Search results are returned with the same prefix, for example `shared:Projects/plan.md:12: roadmap item`, so they can be passed directly to another file tool.
+
+**Tool preference:** use the built-in file tools for the workspace and shared workspace. Use MCP filesystem tools only for external directories outside those roots. This avoids the common failure mode where an agent uses `mcp_filesystem_*` for its own workspace or the shared area.
+
+**Sandboxing:** `..` components are rejected, symlinks that escape the allowed roots are blocked, and paths outside the workspace/shared/state roots are denied. The shared workspace is writable by all agents.
+
+**Windows paths:** only the exact prefixes `workspace:`, `shared:`, and `state:` are interpreted. Drive letters such as `C:\...` are treated as literal paths.
+
 ### `[tool_timeouts]`
 
 Controls how long tool executions may run before they are cancelled. Both
@@ -427,6 +463,12 @@ session_ttl_hours = 168
 | `username` | string | `"admin"` | Admin username. |
 | `password_hash` | string | `""` (empty) | Argon2id password hash in PHC string format. Generate with `openfang auth hash-password`. |
 | `session_ttl_hours` | u64 | `168` (7 days) | Session token lifetime in hours. |
+
+> **Cron mutations require an operator credential.** Creating, editing,
+> deleting, enabling, or manually running a cron job requires a valid API key
+> or a logged-in dashboard session. If `api_key` is empty and `[auth]` is
+> disabled, loopback callers can still read cron data but cannot mutate it.
+> Enable dashboard login or set an API key to manage schedules.
 
 **Generating a password hash:**
 
@@ -1618,6 +1660,40 @@ default_timeout_secs = 300
 | Field | Default | Description |
 |-------|---------|-------------|
 | `default_timeout_secs` | `180` | Seconds of inactivity before marking an agent as unresponsive. Per-agent `heartbeat_interval_secs` in autonomous config overrides this. |
+
+### Local TTS/STT (OpenAI-compatible)
+
+TTS and speech-to-text can use a local OpenAI-compatible server. Lemonade is
+the tested example:
+
+```toml
+[tts]
+enabled = true
+provider = "openai"
+
+[tts.openai]
+model = "kokoro-v1"
+voice = "coral"
+format = "mp3"
+
+[media]
+audio_provider = "openai"
+audio_base_url = "http://127.0.0.1:13305/api"
+tts_openai_base_url = "http://127.0.0.1:13305/api"
+audio_model = "Whisper-Large-v3-Turbo"
+```
+
+- `audio_base_url` and `tts_openai_base_url` are the server root **before**
+  `/v1/audio/...`, so Lemonade needs the `/api` suffix.
+- `[media] audio_model` overrides the provider default (`whisper-1` for
+  OpenAI) and is required for Lemonade's `Whisper-*` model names.
+- No `OPENAI_API_KEY` is required when a custom base URL is set. If the key is
+  present it is sent as a bearer token; local servers normally ignore it.
+- The cloud OpenAI endpoint still requires `OPENAI_API_KEY`.
+
+Lemonade exposes TTS as `kokoro-v1` (voice `coral` in the example) and
+transcription as a downloaded `Whisper-*` model. Start the Lemonade server on
+`127.0.0.1:13305`; no API key is needed by default.
 
 ### Autonomous Guardrails (per-agent manifest)
 
