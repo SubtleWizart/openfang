@@ -1007,6 +1007,10 @@ function chatPage() {
           });
           streamedTools.forEach(function(t) {
             t.running = false;
+            // The final response re-renders the tool card. The live TTS
+            // element already autoplayed when the result arrived, so clear
+            // the flag to prevent a second playback on re-render.
+            t._audioAutoplay = false;
             // Text-detected tool calls (model leaked as text) — mark as not executed
             if (t.id && t.id.indexOf('-txt-') !== -1 && !t.result) {
               t.result = 'Model attempted this call as text (not executed via tool system)';
