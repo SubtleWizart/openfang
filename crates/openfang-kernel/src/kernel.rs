@@ -1348,41 +1348,10 @@ impl OpenFangKernel {
                                         if disk_manifest.exec_policy.is_some() {
                                             disk_has_exec_policy_override = true;
                                         }
-                                        // Compare key fields to detect changes.
-                                        // IMPORTANT: keep this list in sync with AgentManifest
-                                        // fields that users may legitimately edit in agent.toml.
-                                        // Missing a field here means changes to it are silently
-                                        // ignored until the agent is deleted and recreated.
-                                        let changed = disk_manifest.name != entry.manifest.name
-                                            || disk_manifest.description
-                                                != entry.manifest.description
-                                            || disk_manifest.model.system_prompt
-                                                != entry.manifest.model.system_prompt
-                                            || disk_manifest.model.provider
-                                                != entry.manifest.model.provider
-                                            || disk_manifest.model.model
-                                                != entry.manifest.model.model
-                                            || disk_manifest.capabilities.tools
-                                                != entry.manifest.capabilities.tools
-                                            || disk_manifest.tool_allowlist
-                                                != entry.manifest.tool_allowlist
-                                            || disk_manifest.tool_blocklist
-                                                != entry.manifest.tool_blocklist
-                                            || disk_manifest.skills != entry.manifest.skills
-                                            || disk_manifest.mcp_servers
-                                                != entry.manifest.mcp_servers
-                                            // Fields previously missing from this check (#1087):
-                                            // Only compare workspace when the TOML explicitly sets
-                                            // one, so the kernel-assigned default path in the DB
-                                            // is not overwritten for agents that omit the field.
-                                            || disk_manifest.workspace.as_ref().is_some_and(
-                                                |w| Some(w) != entry.manifest.workspace.as_ref(),
-                                            )
-                                            || disk_manifest.schedule != entry.manifest.schedule
-                                            || disk_manifest.autonomous != entry.manifest.autonomous
-                                            || disk_manifest.resources != entry.manifest.resources
-                                            || disk_manifest.exec_policy
-                                                != entry.manifest.exec_policy;
+                                        let changed = agent_manifest_differs_from_disk(
+                                            &disk_manifest,
+                                            &entry.manifest,
+                                        );
                                         if changed {
                                             info!(
                                                 agent = %name,
@@ -6795,11 +6764,40 @@ impl OpenFangKernel {
     }
 }
 
-/// Convert a manifest's capability declarations into Capability enums.
+/// Return true when the on-disk manifest has a user-editable field that differs
+/// from the manifest cached in the database.
 ///
-/// If a `profile` is set and the manifest has no explicit tools, the profile's
-/// implied capabilities are used as a base — preserving any non-tool overrides
-/// from the manifest.
+/// IMPORTANT: keep this list in sync with `AgentManifest` fields that users may
+/// legitimately edit in agent.toml. Missing a field means changes to it are
+/// silently ignored until the agent is deleted and recreated.
+fn agent_manifest_differs_from_disk(disk: &AgentManifest, entry: &AgentManifest) -> bool {
+    disk.name != entry.name
+        || disk.description != entry.description
+        || disk.model.system_prompt != entry.model.system_prompt
+        || disk.model.provider != entry.model.provider
+        || disk.model.model != entry.model.model
+        // The profile expands to the effective tool list when
+        // capabilities.tools is empty. Without this comparison, changing only
+        // the profile in agent.toml is silently ignored.
+        || disk.profile != entry.profile
+        || disk.capabilities.tools != entry.capabilities.tools
+        || disk.tool_allowlist != entry.tool_allowlist
+        || disk.tool_blocklist != entry.tool_blocklist
+        || disk.skills != entry.skills
+        || disk.mcp_servers != entry.mcp_servers
+        // Only compare workspace when the TOML explicitly sets one, so the
+        // kernel-assigned default path in the DB is not overwritten for agents
+        // that omit the field (#1087).
+        || disk
+            .workspace
+            .as_ref()
+            .is_some_and(|w| Some(w) != entry.workspace.as_ref())
+        || disk.schedule != entry.schedule
+        || disk.autonomous != entry.autonomous
+        || disk.resources != entry.resources
+        || disk.exec_policy != entry.exec_policy
+}
+
 /// Merge `disk` (manifest read from agent.toml) onto `entry` (manifest in DB),
 /// preserving kernel-assigned defaults that the user didn't write to TOML.
 ///
@@ -8143,6 +8141,25 @@ mod tests {
         assert!(caps.contains(&Capability::ToolInvoke("file_read".to_string())));
         assert!(caps.contains(&Capability::AgentSpawn));
         assert_eq!(caps.len(), 3); // 2 tools + agent_spawn
+    }
+
+    /// A profile change alters the effective tool list when
+    /// `capabilities.tools` is empty, so it must trigger a TOML reload.
+    #[test]
+    fn test_profile_only_change_is_detected() {
+        let entry = AgentManifest::default();
+        let mut disk = entry.clone();
+        disk.profile = Some(ToolProfile::Messaging);
+
+        assert!(agent_manifest_differs_from_disk(&disk, &entry));
+    }
+
+    /// An unchanged manifest must not be treated as edited, or startup would
+    /// rewrite the DB on every boot.
+    #[test]
+    fn test_identical_manifest_is_not_changed() {
+        let entry = AgentManifest::default();
+        assert!(!agent_manifest_differs_from_disk(&entry, &entry));
     }
 
     /// Regression for #1087: when the user edits any field in agent.toml
