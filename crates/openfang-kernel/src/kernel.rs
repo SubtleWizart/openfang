@@ -1236,6 +1236,12 @@ impl OpenFangKernel {
             }
         }
 
+        info!(
+            default_secs = config.tool_timeouts.default_secs,
+            agent_secs = config.tool_timeouts.agent_secs,
+            "Tool timeouts configured"
+        );
+
         let kernel = Self {
             config,
             registry: AgentRegistry::new(),
@@ -2425,6 +2431,7 @@ impl OpenFangKernel {
                 ctx_window,
                 Some(&kernel_clone.process_manager),
                 content_blocks,
+                Some(&kernel_clone.config.tool_timeouts),
             )
             .await;
 
@@ -3026,6 +3033,7 @@ impl OpenFangKernel {
             ctx_window,
             Some(&self.process_manager),
             content_blocks,
+            Some(&self.config.tool_timeouts),
         )
         .await
         .map_err(KernelError::OpenFang)?;

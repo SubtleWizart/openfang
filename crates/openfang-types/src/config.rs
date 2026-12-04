@@ -1287,6 +1287,9 @@ pub struct KernelConfig {
     /// Heartbeat monitor settings.
     #[serde(default)]
     pub heartbeat: HeartbeatSettings,
+    /// Tool execution timeout settings.
+    #[serde(default)]
+    pub tool_timeouts: ToolTimeoutConfig,
     /// Per-skill runtime config (from `[skills.<skill-name>]` sections).
     ///
     /// When a skill declares a `config:` section in its SKILL.md frontmatter,
@@ -1322,6 +1325,32 @@ impl Default for HeartbeatSettings {
     fn default() -> Self {
         Self {
             default_timeout_secs: default_heartbeat_timeout(),
+        }
+    }
+}
+
+/// Tool execution timeout settings exposed in `[tool_timeouts]`.
+///
+/// Both values are in seconds. A value of `0` disables the timeout for that
+/// class of tool, which lets tools run until they finish on their own. The
+/// `OPENFANG_TOOL_TIMEOUT_SECS` and `OPENFANG_AGENT_TOOL_TIMEOUT_SECS`
+/// environment variables take precedence over these values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolTimeoutConfig {
+    /// Timeout for regular tool executions (browser, shell, file ops, etc.).
+    /// Default: 120.
+    pub default_secs: u64,
+    /// Timeout for inter-agent tool calls (`agent_send`, `agent_spawn`).
+    /// Default: 600.
+    pub agent_secs: u64,
+}
+
+impl Default for ToolTimeoutConfig {
+    fn default() -> Self {
+        Self {
+            default_secs: 120,
+            agent_secs: 600,
         }
     }
 }
@@ -1545,6 +1574,7 @@ impl Default for KernelConfig {
             auth: AuthConfig::default(),
             workflows_dir: None,
             heartbeat: HeartbeatSettings::default(),
+            tool_timeouts: ToolTimeoutConfig::default(),
             skills: HashMap::new(),
         }
     }
@@ -1671,6 +1701,7 @@ impl std::fmt::Debug for KernelConfig {
                 &format!("{} mapping(s)", self.provider_api_keys.len()),
             )
             .field("auth", &format!("enabled={}", self.auth.enabled))
+            .field("tool_timeouts", &self.tool_timeouts)
             .field("skills", &format!("{} skill config(s)", self.skills.len()))
             .finish()
     }
@@ -3969,6 +4000,48 @@ mod tests {
         let config = KernelConfig::default();
         let toml_str = toml::to_string_pretty(&config).unwrap();
         assert!(toml_str.contains("log_level"));
+    }
+
+    #[test]
+    fn test_tool_timeouts_default() {
+        let config = KernelConfig::default();
+        assert_eq!(config.tool_timeouts.default_secs, 120);
+        assert_eq!(config.tool_timeouts.agent_secs, 600);
+    }
+
+    #[test]
+    fn test_tool_timeouts_parse_section() {
+        let toml_str = r#"
+            [tool_timeouts]
+            default_secs = 300
+            agent_secs = 7200
+        "#;
+        let config: KernelConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.tool_timeouts.default_secs, 300);
+        assert_eq!(config.tool_timeouts.agent_secs, 7200);
+    }
+
+    #[test]
+    fn test_tool_timeouts_partial_section_uses_defaults() {
+        let toml_str = r#"
+            [tool_timeouts]
+            agent_secs = 7200
+        "#;
+        let config: KernelConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.tool_timeouts.default_secs, 120);
+        assert_eq!(config.tool_timeouts.agent_secs, 7200);
+    }
+
+    #[test]
+    fn test_tool_timeouts_zero_is_allowed() {
+        let toml_str = r#"
+            [tool_timeouts]
+            default_secs = 0
+            agent_secs = 0
+        "#;
+        let config: KernelConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.tool_timeouts.default_secs, 0);
+        assert_eq!(config.tool_timeouts.agent_secs, 0);
     }
 
     #[test]

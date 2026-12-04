@@ -30,6 +30,14 @@ listen_addr = "127.0.0.1:4200"           # OFP listen address
 # filesystem tools for these roots.
 # shared_workspace = "~/.openfang/workspaces/shared"
 
+# Tool execution timeouts (seconds). Set a value to 0 to disable that timeout.
+# The OPENFANG_TOOL_TIMEOUT_SECS and OPENFANG_AGENT_TOOL_TIMEOUT_SECS env vars
+# take precedence over these values.
+[tool_timeouts]
+default_secs = 120                        # Regular tools (browser, shell, file ops)
+agent_secs = 600                          # Inter-agent tools (agent_send, agent_spawn)
+                                          # Raise for slow local inference (e.g. 7200)
+
 # Local TTS/STT via an OpenAI-compatible server (Lemonade example).
 # No API key is needed for a local custom base URL; a key is sent only when set.
 # [tts]
