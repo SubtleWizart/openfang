@@ -24,11 +24,23 @@ listen_addr = "127.0.0.1:4200"           # OFP listen address
 # shared_secret = ""                      # Required for P2P authentication
 
 # Shared team workspace — accessible by all agents through the built-in file tools.
-# Use `shared:relative/path` in file_read/file_write/file_list/file_search/apply_patch.
+# Use `shared:relative/path` in file_read/file_write/file_edit/file_list/file_search.
 # Use `workspace:` or a bare relative path for the per-agent workspace, and
 # `state:` for private agent state. Prefer these built-in tools over MCP
 # filesystem tools for these roots.
 # shared_workspace = "~/.openfang/workspaces/shared"
+
+# Filesystem tool safety.
+# `file_delete` soft-deletes to .trash by default and requires approval.
+# `file_move` also requires approval by default. Overwrites are backed up
+# under .backups/. Set these to false to remove the tools from the agent
+# tool list entirely.
+# [filesystem]
+# allow_delete = true
+# allow_move = true
+#
+# [approval]
+# require_approval = ["shell_exec", "file_delete", "file_move"]
 
 # Tool execution timeouts (seconds). Set a value to 0 to disable that timeout.
 # The OPENFANG_TOOL_TIMEOUT_SECS and OPENFANG_AGENT_TOOL_TIMEOUT_SECS env vars

@@ -317,6 +317,7 @@ impl ToolProfile {
             Self::Coding => vec![
                 "file_read",
                 "file_write",
+                "file_edit",
                 "file_list",
                 "file_search",
                 "shell_exec",
@@ -327,12 +328,14 @@ impl ToolProfile {
                 "web_search",
                 "file_read",
                 "file_write",
+                "file_edit",
                 "file_search",
             ],
             Self::Messaging => vec!["agent_send", "agent_list", "memory_store", "memory_recall"],
             Self::Automation => vec![
                 "file_read",
                 "file_write",
+                "file_edit",
                 "file_list",
                 "file_search",
                 "shell_exec",
@@ -856,10 +859,11 @@ mod tests {
     fn test_tool_profile_coding() {
         let tools = ToolProfile::Coding.tools();
         assert!(tools.contains(&"file_read".to_string()));
+        assert!(tools.contains(&"file_edit".to_string()));
         assert!(tools.contains(&"file_search".to_string()));
         assert!(tools.contains(&"shell_exec".to_string()));
         assert!(tools.contains(&"web_fetch".to_string()));
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
     }
 
     #[test]
@@ -867,8 +871,9 @@ mod tests {
         let tools = ToolProfile::Research.tools();
         assert!(tools.contains(&"web_fetch".to_string()));
         assert!(tools.contains(&"web_search".to_string()));
+        assert!(tools.contains(&"file_edit".to_string()));
         assert!(tools.contains(&"file_search".to_string()));
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
     }
 
     #[test]
@@ -882,8 +887,9 @@ mod tests {
     #[test]
     fn test_tool_profile_automation() {
         let tools = ToolProfile::Automation.tools();
+        assert!(tools.contains(&"file_edit".to_string()));
         assert!(tools.contains(&"file_search".to_string()));
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
     }
 
     #[test]

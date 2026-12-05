@@ -160,9 +160,10 @@ impl ApprovalManager {
     /// Classify the risk level of a tool invocation.
     pub fn classify_risk(tool_name: &str) -> RiskLevel {
         match tool_name {
-            "shell_exec" => RiskLevel::Critical,
-            "file_write" | "file_delete" => RiskLevel::High,
-            "web_fetch" | "browser_navigate" => RiskLevel::Medium,
+            "shell_exec" | "process_start" => RiskLevel::Critical,
+            "file_delete" | "file_move" => RiskLevel::High,
+            "file_write" | "file_edit" => RiskLevel::Medium,
+            "file_copy" | "web_fetch" | "browser_navigate" => RiskLevel::Medium,
             _ => RiskLevel::Low,
         }
     }
@@ -222,7 +223,10 @@ mod tests {
     fn test_requires_approval_default() {
         let mgr = default_manager();
         assert!(mgr.requires_approval("shell_exec"));
+        assert!(mgr.requires_approval("file_delete"));
+        assert!(mgr.requires_approval("file_move"));
         assert!(!mgr.requires_approval("file_read"));
+        assert!(!mgr.requires_approval("file_edit"));
     }
 
     #[test]
@@ -251,12 +255,25 @@ mod tests {
             RiskLevel::Critical
         );
         assert_eq!(
+            ApprovalManager::classify_risk("process_start"),
+            RiskLevel::Critical
+        );
+        assert_eq!(
             ApprovalManager::classify_risk("file_write"),
-            RiskLevel::High
+            RiskLevel::Medium
+        );
+        assert_eq!(
+            ApprovalManager::classify_risk("file_edit"),
+            RiskLevel::Medium
         );
         assert_eq!(
             ApprovalManager::classify_risk("file_delete"),
             RiskLevel::High
+        );
+        assert_eq!(ApprovalManager::classify_risk("file_move"), RiskLevel::High);
+        assert_eq!(
+            ApprovalManager::classify_risk("file_copy"),
+            RiskLevel::Medium
         );
         assert_eq!(
             ApprovalManager::classify_risk("web_fetch"),
@@ -460,7 +477,14 @@ mod tests {
     fn test_policy_defaults() {
         let mgr = default_manager();
         let policy = mgr.policy();
-        assert_eq!(policy.require_approval, vec!["shell_exec".to_string()]);
+        assert_eq!(
+            policy.require_approval,
+            vec![
+                "shell_exec".to_string(),
+                "file_delete".to_string(),
+                "file_move".to_string()
+            ]
+        );
         assert_eq!(policy.timeout_secs, 60);
         assert!(!policy.auto_approve_autonomous);
     }

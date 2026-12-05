@@ -16,6 +16,7 @@ Complete reference for `config.toml`, covering every configurable field in the O
   - [\[memory\]](#memory)
   - [\[network\]](#network)
   - [Shared Workspace](#shared-workspace)
+  - [Filesystem Safety](#filesystem-safety)
   - [\[tool\_timeouts\]](#tool_timeouts)
   - [\[web\]](#web)
   - [\[channels\]](#channels)
@@ -406,7 +407,7 @@ The built-in file tools understand three logical roots:
 | `shared:` | Shared team workspace | `shared:Projects/plan.md` |
 | `state:` | Private per-agent state | `state:memory/today.md` |
 
-This applies to `file_read`, `file_write`, `file_list`, `file_search`, `create_directory`, `apply_patch`, channel attachments, and speech-to-text input.
+This applies to `file_read`, `file_write`, `file_edit`, `file_list`, `file_search`, `file_delete`, `file_move`, `file_copy`, `create_directory`, channel attachments, and speech-to-text input.
 
 ```json
 {"path": "shared:Projects/plan.md"}
@@ -421,6 +422,43 @@ Search results are returned with the same prefix, for example `shared:Projects/p
 **Sandboxing:** `..` components are rejected, symlinks that escape the allowed roots are blocked, and paths outside the workspace/shared/state roots are denied. The shared workspace is writable by all agents.
 
 **Windows paths:** only the exact prefixes `workspace:`, `shared:`, and `state:` are interpreted. Drive letters such as `C:\...` are treated as literal paths.
+
+### Filesystem Safety
+
+The built-in file tools back up destructive changes:
+
+- `file_write` and `file_edit` copy an existing file to `.backups/<timestamp>/...` before overwriting it.
+- `file_delete` moves the file to `.trash/<timestamp>/...` by default. Set `permanent: true` to unlink it.
+- `file_move` and `file_copy` fail if the destination exists unless `overwrite: true`; overwritten destinations are backed up.
+- `file_delete` and `file_move` require human approval by default.
+- These tools operate on files only. Directory deletion is not exposed as a built-in tool.
+
+Hard-disable the destructive tools:
+
+```toml
+[filesystem]
+allow_delete = false
+allow_move = false
+```
+
+When disabled, the corresponding tool is removed from every agent's tool list.
+
+Approval policy:
+
+```toml
+[approval]
+require_approval = ["shell_exec", "file_delete", "file_move"]
+```
+
+Per-agent blocklist:
+
+```toml
+tool_blocklist = ["file_delete", "file_move"]
+```
+
+`.backups/` and `.trash/` are hidden directories and are skipped by `file_search` unless `include_hidden = true`. Prune them periodically.
+
+**Shell caveat:** `shell_exec` and `process_start` can bypass these file tools if the exec allowlist permits interpreters or wrapper commands such as `python`, `node`, `npm`, `uv`, `env`, `find`, or `timeout`. Keep the exec allowlist narrow, restrict `shell_exec` per agent, or require approval for shell tools.
 
 ### `[tool_timeouts]`
 

@@ -31,6 +31,10 @@ pub struct PromptContext {
     pub shared_workspace_path: Option<String>,
     /// Agent private state directory, if configured.
     pub state_dir_path: Option<String>,
+    /// Whether the `file_delete` tool is available.
+    pub allow_file_delete: bool,
+    /// Whether the `file_move` tool is available.
+    pub allow_file_move: bool,
     /// SOUL.md content (persona).
     pub soul_md: Option<String>,
     /// USER.md content.
@@ -113,6 +117,8 @@ pub fn build_system_prompt(ctx: &PromptContext) -> String {
         ctx.workspace_path.as_deref(),
         ctx.shared_workspace_path.as_deref(),
         ctx.state_dir_path.as_deref(),
+        ctx.allow_file_delete,
+        ctx.allow_file_move,
     ) {
         sections.push(file_access);
     }
@@ -365,6 +371,8 @@ fn build_file_access_section(
     workspace_path: Option<&str>,
     shared_workspace_path: Option<&str>,
     state_dir_path: Option<&str>,
+    allow_file_delete: bool,
+    allow_file_move: bool,
 ) -> Option<String> {
     if workspace_path.is_none() && shared_workspace_path.is_none() && state_dir_path.is_none() {
         return None;
@@ -381,13 +389,43 @@ fn build_file_access_section(
         lines.push(format!("- Private state: `{state}`"));
     }
 
+    let mut tools = vec![
+        "file_read",
+        "file_write",
+        "file_edit",
+        "file_list",
+        "file_search",
+        "create_directory",
+        "file_copy",
+    ];
+    if allow_file_move {
+        tools.push("file_move");
+    }
+    if allow_file_delete {
+        tools.push("file_delete");
+    }
+
     lines.push(String::new());
-    lines.push(
-        "Use the built-in file_read, file_write, file_list, file_search, \
-         create_directory, and apply_patch tools for these locations. Prefer \
-         them over MCP filesystem tools."
-            .to_string(),
-    );
+    lines.push(format!(
+        "Use the built-in {} tools for these locations. Prefer them over MCP \
+         filesystem tools. Overwrites are backed up under `.backups/`.",
+        join_tool_names(&tools)
+    ));
+    if allow_file_delete || allow_file_move {
+        let mut destructive = Vec::new();
+        if allow_file_delete {
+            destructive.push(
+                "file_delete moves files to `.trash/` by default and requires human approval",
+            );
+        }
+        if allow_file_move {
+            destructive.push("file_move requires human approval");
+        }
+        lines.push(format!(
+            "Destructive operations: {}. Use `permanent: true` only when a permanent delete is intended.",
+            destructive.join("; ")
+        ));
+    }
     lines.push(String::new());
     if shared_workspace_path.is_some() {
         lines.push("- `shared:relative/path` targets the shared workspace.".to_string());
@@ -403,6 +441,20 @@ fn build_file_access_section(
     );
 
     Some(lines.join("\n"))
+}
+
+fn join_tool_names(tools: &[&str]) -> String {
+    match tools {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        _ => {
+            let mut out = tools[..tools.len() - 1].join(", ");
+            out.push_str(", and ");
+            out.push_str(tools[tools.len() - 1]);
+            out
+        }
+    }
 }
 
 fn build_mcp_section(mcp_summary: &str) -> String {
@@ -563,8 +615,8 @@ const OPERATIONAL_GUIDELINES: &str = "\
 /// Map a tool name to its category for grouping.
 pub fn tool_category(name: &str) -> &'static str {
     match name {
-        "file_read" | "file_write" | "file_list" | "file_delete" | "file_move" | "file_copy"
-        | "file_search" => "Files",
+        "file_read" | "file_write" | "file_edit" | "file_list" | "file_delete" | "file_move"
+        | "file_copy" | "file_search" => "Files",
 
         "web_search" | "web_fetch" => "Web",
 
@@ -599,9 +651,10 @@ pub fn tool_hint(name: &str) -> &'static str {
     match name {
         // Files
         "file_read" => "read file contents",
-        "file_write" => "create or overwrite a file",
+        "file_write" => "create or overwrite a file (backs up existing content)",
+        "file_edit" => "replace exact text in a file (backs up the original)",
         "file_list" => "list directory contents",
-        "file_delete" => "delete a file",
+        "file_delete" => "move a file to .trash, or delete it permanently",
         "file_move" => "move or rename a file",
         "file_copy" => "copy a file",
         "file_search" => "search file names and contents",
@@ -813,6 +866,7 @@ mod tests {
     #[test]
     fn test_tool_categories() {
         assert_eq!(tool_category("file_read"), "Files");
+        assert_eq!(tool_category("file_edit"), "Files");
         assert_eq!(tool_category("web_search"), "Web");
         assert_eq!(tool_category("browser_navigate"), "Browser");
         assert_eq!(tool_category("shell_exec"), "Shell");
@@ -826,6 +880,7 @@ mod tests {
     fn test_tool_hints() {
         assert!(!tool_hint("web_search").is_empty());
         assert!(!tool_hint("file_read").is_empty());
+        assert!(!tool_hint("file_edit").is_empty());
         assert!(!tool_hint("browser_navigate").is_empty());
         assert!(tool_hint("some_unknown_tool").is_empty());
     }
@@ -1060,6 +1115,22 @@ mod tests {
         assert!(prompt.contains("## File Access"));
         assert!(!prompt.contains("`shared:relative/path`"));
         assert!(prompt.contains("MCP filesystem tools only for external"));
+    }
+
+    #[test]
+    fn test_file_access_destructive_tools_follow_policy() {
+        let mut ctx = basic_ctx();
+        ctx.workspace_path = Some("/home/user/project".to_string());
+
+        let prompt = build_system_prompt(&ctx);
+        assert!(!prompt.contains("file_delete moves files"));
+        assert!(!prompt.contains("file_move requires"));
+
+        ctx.allow_file_delete = true;
+        ctx.allow_file_move = true;
+        let prompt = build_system_prompt(&ctx);
+        assert!(prompt.contains("file_delete moves files"));
+        assert!(prompt.contains("file_move requires"));
     }
 
     #[test]

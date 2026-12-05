@@ -12,10 +12,13 @@ pub fn map_tool_name(openclaw_name: &str) -> Option<&'static str> {
         // Claude-style tool names (capitalized)
         "Read" | "read" | "read_file" => Some("file_read"),
         "Write" | "write" | "write_file" => Some("file_write"),
-        "Edit" | "edit" => Some("file_write"),
+        "Edit" | "edit" | "edit_file" | "str_replace" | "replace_in_file" => Some("file_edit"),
         "Glob" | "glob" | "list_files" => Some("file_list"),
         "Grep" | "grep" => Some("file_list"),
         "search_files" | "find_files" => Some("file_search"),
+        "delete_file" | "remove_file" => Some("file_delete"),
+        "move_file" | "rename_file" => Some("file_move"),
+        "copy_file" => Some("file_copy"),
         "Mkdir" | "mkdir" | "make_directory" | "makeDirectory" | "make_dir" | "makedir"
         | "create_dir" | "createDir" | "createDirectory" | "new_directory" | "new_folder"
         | "create_folder" | "createFolder" => Some("create_directory"),
@@ -59,10 +62,13 @@ pub fn is_known_openfang_tool(name: &str) -> bool {
         name,
         "file_read"
             | "file_write"
+            | "file_edit"
             | "file_list"
             | "file_search"
+            | "file_delete"
+            | "file_move"
+            | "file_copy"
             | "create_directory"
-            | "apply_patch"
             | "shell_exec"
             | "web_search"
             | "web_fetch"
@@ -96,7 +102,7 @@ mod tests {
         // Claude-style capitalized
         assert_eq!(map_tool_name("Read"), Some("file_read"));
         assert_eq!(map_tool_name("Write"), Some("file_write"));
-        assert_eq!(map_tool_name("Edit"), Some("file_write"));
+        assert_eq!(map_tool_name("Edit"), Some("file_edit"));
         assert_eq!(map_tool_name("Glob"), Some("file_list"));
         assert_eq!(map_tool_name("Grep"), Some("file_list"));
         assert_eq!(map_tool_name("Bash"), Some("shell_exec"));
@@ -106,7 +112,7 @@ mod tests {
         // Lowercase variants
         assert_eq!(map_tool_name("read"), Some("file_read"));
         assert_eq!(map_tool_name("write"), Some("file_write"));
-        assert_eq!(map_tool_name("edit"), Some("file_write"));
+        assert_eq!(map_tool_name("edit"), Some("file_edit"));
         assert_eq!(map_tool_name("glob"), Some("file_list"));
         assert_eq!(map_tool_name("grep"), Some("file_list"));
         assert_eq!(map_tool_name("bash"), Some("shell_exec"));
@@ -119,6 +125,11 @@ mod tests {
         assert_eq!(map_tool_name("list_files"), Some("file_list"));
         assert_eq!(map_tool_name("search_files"), Some("file_search"));
         assert_eq!(map_tool_name("find_files"), Some("file_search"));
+        assert_eq!(map_tool_name("edit_file"), Some("file_edit"));
+        assert_eq!(map_tool_name("str_replace"), Some("file_edit"));
+        assert_eq!(map_tool_name("delete_file"), Some("file_delete"));
+        assert_eq!(map_tool_name("move_file"), Some("file_move"));
+        assert_eq!(map_tool_name("copy_file"), Some("file_copy"));
         assert_eq!(map_tool_name("fetch_url"), Some("web_fetch"));
         assert_eq!(map_tool_name("web_fetch"), Some("web_fetch"));
         assert_eq!(map_tool_name("web_search"), Some("web_search"));
@@ -196,10 +207,13 @@ mod tests {
         let known = [
             "file_read",
             "file_write",
+            "file_edit",
             "file_list",
             "file_search",
+            "file_delete",
+            "file_move",
+            "file_copy",
             "create_directory",
-            "apply_patch",
             "shell_exec",
             "web_search",
             "web_fetch",
