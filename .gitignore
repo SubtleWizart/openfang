@@ -48,3 +48,6 @@ Thumbs.db
 
 # Personal deploy scripts
 scripts/deploy-remote.sh
+
+# Local reference copy of the pre-fork app (very large, not source)
+custom OpenFang old/

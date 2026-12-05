@@ -1192,6 +1192,10 @@ impl App {
             } => {
                 self.chat.tool_result(&name, &result_preview, is_error);
             }
+            // Authoritative turn result is only needed by the web dashboard,
+            // which has no separate AgentLoopResult. The TUI finalizes from
+            // the result returned by the agent loop instead.
+            StreamEvent::TurnComplete { .. } => {}
         }
     }
 

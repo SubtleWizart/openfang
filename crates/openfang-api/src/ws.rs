@@ -635,6 +635,14 @@ async fn handle_text_message(
                 return;
             }
 
+            // Turn identity: the client supplies one so it can filter events
+            // belonging to this chat turn. Fall back to a server-generated ID.
+            let turn_id = parsed["turn_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
             // Resolve file attachments into image content blocks
             let mut has_images = false;
             let mut ws_content_blocks: Option<Vec<openfang_types::message::ContentBlock>> = None;
@@ -685,9 +693,10 @@ async fn handle_text_message(
             }
 
             // Send typing lifecycle: start
-            let _ = send_json(
+            let _ = send_turn_json(
                 sender,
-                &serde_json::json!({
+                &turn_id,
+                serde_json::json!({
                     "type": "typing",
                     "state": "start",
                 }),
@@ -716,11 +725,17 @@ async fn handle_text_message(
                     // that happens in the kernel task after the loop.
                     let sender_stream = Arc::clone(sender);
                     let verbose_clone = Arc::clone(verbose);
+                    let turn_id_stream = turn_id.clone();
                     let stream_task = tokio::spawn(async move {
                         let mut text_buffer = String::new();
                         let mut accumulated_text = String::new();
                         let mut stream_usage: Option<openfang_types::message::TokenUsage> = None;
-                        let mut is_silent = false;
+                        let mut turn_complete: Option<(
+                            String,
+                            bool,
+                            openfang_types::message::TokenUsage,
+                            u32,
+                        )> = None;
                         let far_future = tokio::time::Instant::now() + Duration::from_secs(86400);
                         let mut flush_deadline = far_future;
 
@@ -738,69 +753,92 @@ async fn handle_text_message(
                                             // Stream ended — flush remaining text
                                             let _ = flush_text_buffer(
                                                 &sender_stream,
+                                                &turn_id_stream,
                                                 &mut text_buffer,
                                             )
                                             .await;
                                             break;
                                         }
-                                        Some(ev) => {
-                                            // Capture ContentComplete for immediate response
-                                            if let StreamEvent::ContentComplete { usage, .. } = &ev {
-                                                stream_usage = Some(*usage);
-                                                // Don't forward — handled below
-                                                continue;
-                                            }
-
-                                            if let StreamEvent::TextDelta { ref text } = ev {
-                                                accumulated_text.push_str(text);
-                                                text_buffer.push_str(text);
-                                                if text_buffer.len() >= DEBOUNCE_CHARS {
-                                                    let _ = flush_text_buffer(
-                                                        &sender_stream,
-                                                        &mut text_buffer,
-                                                    )
-                                                    .await;
-                                                    flush_deadline = far_future;
-                                                } else if flush_deadline >= far_future {
-                                                    flush_deadline =
-                                                        tokio::time::Instant::now()
-                                                            + Duration::from_millis(DEBOUNCE_MS);
-                                                }
-                                            } else {
-                                                // Flush pending text before non-text events
+                                        Some(StreamEvent::ContentComplete { usage, .. }) => {
+                                            stream_usage = Some(usage);
+                                            // Don't forward — handled below
+                                        }
+                                        Some(StreamEvent::TurnComplete {
+                                            response,
+                                            silent,
+                                            usage,
+                                            iterations,
+                                        }) => {
+                                            // Authoritative turn result. Flush any
+                                            // pending text, then stop forwarding:
+                                            // no more events belong to this turn.
+                                            let _ = flush_text_buffer(
+                                                &sender_stream,
+                                                &turn_id_stream,
+                                                &mut text_buffer,
+                                            )
+                                            .await;
+                                            turn_complete =
+                                                Some((response, silent, usage, iterations));
+                                            break;
+                                        }
+                                        Some(StreamEvent::TextDelta { text }) => {
+                                            accumulated_text.push_str(&text);
+                                            text_buffer.push_str(&text);
+                                            if text_buffer.len() >= DEBOUNCE_CHARS {
                                                 let _ = flush_text_buffer(
                                                     &sender_stream,
+                                                    &turn_id_stream,
                                                     &mut text_buffer,
                                                 )
                                                 .await;
                                                 flush_deadline = far_future;
+                                            } else if flush_deadline >= far_future {
+                                                flush_deadline =
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_millis(DEBOUNCE_MS);
+                                            }
+                                        }
+                                        Some(ev) => {
+                                            // Flush pending text before non-text events
+                                            let _ = flush_text_buffer(
+                                                &sender_stream,
+                                                &turn_id_stream,
+                                                &mut text_buffer,
+                                            )
+                                            .await;
+                                            flush_deadline = far_future;
 
-                                                // Send typing indicator for tool events
-                                                if let StreamEvent::ToolUseStart {
-                                                    ref name, ..
-                                                } = ev
-                                                {
-                                                    let _ = send_json(
-                                                        &sender_stream,
-                                                        &serde_json::json!({
-                                                            "type": "typing",
-                                                            "state": "tool",
-                                                            "tool": name,
-                                                        }),
-                                                    )
-                                                    .await;
-                                                }
+                                            // Send typing indicator for tool events
+                                            if let StreamEvent::ToolUseStart {
+                                                name, ..
+                                            } = &ev
+                                            {
+                                                let _ = send_turn_json(
+                                                    &sender_stream,
+                                                    &turn_id_stream,
+                                                    serde_json::json!({
+                                                        "type": "typing",
+                                                        "state": "tool",
+                                                        "tool": name,
+                                                    }),
+                                                )
+                                                .await;
+                                            }
 
-                                                // Map event to JSON with verbose filtering
-                                                if let Some(json) =
-                                                    map_stream_event(&ev, vlevel)
+                                            // Map event to JSON with verbose filtering
+                                            if let Some(json) =
+                                                map_stream_event(&ev, vlevel)
+                                            {
+                                                if send_turn_json(
+                                                    &sender_stream,
+                                                    &turn_id_stream,
+                                                    json,
+                                                )
+                                                .await
+                                                .is_err()
                                                 {
-                                                    if send_json(&sender_stream, &json)
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        break;
-                                                    }
+                                                    break;
                                                 }
                                             }
                                         }
@@ -810,6 +848,7 @@ async fn handle_text_message(
                                     // Timer fired — flush text buffer
                                     let _ = flush_text_buffer(
                                         &sender_stream,
+                                        &turn_id_stream,
                                         &mut text_buffer,
                                     )
                                     .await;
@@ -818,16 +857,7 @@ async fn handle_text_message(
                             }
                         }
 
-                        // Check if the agent signalled NO_REPLY via the stream
-                        // (PhaseChange with a "silent" marker — currently the
-                        // kernel sets result.silent after the loop, so we detect
-                        // it from empty accumulated text when ContentComplete
-                        // had no text deltas at all).
-                        if accumulated_text.is_empty() && stream_usage.is_some() {
-                            is_silent = true;
-                        }
-
-                        (accumulated_text, stream_usage, is_silent)
+                        (accumulated_text, stream_usage, turn_complete)
                     });
 
                     // Wait for the stream to finish (fast — closes as soon as
@@ -839,14 +869,16 @@ async fn handle_text_message(
                     // (canonical session writes, JSONL mirror, compaction).
                     // We don't need its result for the response event.
                     let sender_bg = Arc::clone(sender);
+                    let turn_id_bg = turn_id.clone();
                     tokio::spawn(async move {
                         match handle.await {
                             Ok(Err(e)) => {
                                 warn!("Agent post-processing failed: {e}");
                                 let user_msg = classify_streaming_error(&e);
-                                let _ = send_json(
+                                let _ = send_turn_json(
                                     &sender_bg,
-                                    &serde_json::json!({
+                                    &turn_id_bg,
+                                    serde_json::json!({
                                         "type": "error",
                                         "content": user_msg,
                                     }),
@@ -855,9 +887,10 @@ async fn handle_text_message(
                             }
                             Err(e) => {
                                 warn!("Agent task panicked: {e}");
-                                let _ = send_json(
+                                let _ = send_turn_json(
                                     &sender_bg,
-                                    &serde_json::json!({
+                                    &turn_id_bg,
+                                    serde_json::json!({
                                         "type": "error",
                                         "content": "Internal error occurred",
                                     }),
@@ -870,25 +903,36 @@ async fn handle_text_message(
                         }
                     });
 
-                    // Send the response immediately from stream data
+                    // Send the response immediately from the authoritative turn result.
                     match stream_result {
-                        Ok((accumulated_text, stream_usage, is_silent)) => {
+                        Ok((_accumulated_text, _stream_usage, turn_complete)) => {
                             // Send typing lifecycle: stop
-                            let _ = send_json(
+                            let _ = send_turn_json(
                                 sender,
-                                &serde_json::json!({
+                                &turn_id,
+                                serde_json::json!({
                                     "type": "typing",
                                     "state": "stop",
                                 }),
                             )
                             .await;
 
-                            let usage = stream_usage.unwrap_or_default();
+                            // The kernel always sends TurnComplete when the agent
+                            // loop finishes successfully. If it is missing, the loop
+                            // failed (or the task panicked) before producing a
+                            // result; the background task above reports that through
+                            // an `error` event. Do not synthesise a response bubble
+                            // on top of it.
+                            let Some((response, is_silent, usage, iterations)) = turn_complete
+                            else {
+                                return;
+                            };
 
                             if is_silent {
-                                let _ = send_json(
+                                let _ = send_turn_json(
                                     sender,
-                                    &serde_json::json!({
+                                    &turn_id,
+                                    serde_json::json!({
                                         "type": "silent_complete",
                                         "input_tokens": usage.input_tokens,
                                         "output_tokens": usage.output_tokens,
@@ -899,7 +943,7 @@ async fn handle_text_message(
                             }
 
                             // Strip <think>...</think> blocks
-                            let cleaned = strip_think_tags(&accumulated_text);
+                            let cleaned = strip_think_tags(&response);
 
                             let content = if cleaned.trim().is_empty() {
                                 format!(
@@ -923,14 +967,15 @@ async fn handle_text_message(
                                 "low"
                             };
 
-                            let _ = send_json(
+                            let _ = send_turn_json(
                                 sender,
-                                &serde_json::json!({
+                                &turn_id,
+                                serde_json::json!({
                                     "type": "response",
                                     "content": content,
                                     "input_tokens": usage.input_tokens,
                                     "output_tokens": usage.output_tokens,
-                                    "iterations": 0, // Not available from stream; handle updates later if needed
+                                    "iterations": iterations,
                                     "cost_usd": null,
                                     "context_pressure": pressure,
                                 }),
@@ -939,16 +984,18 @@ async fn handle_text_message(
                         }
                         Err(e) => {
                             warn!("Stream task panicked: {e}");
-                            let _ = send_json(
+                            let _ = send_turn_json(
                                 sender,
-                                &serde_json::json!({
+                                &turn_id,
+                                serde_json::json!({
                                     "type": "typing", "state": "stop",
                                 }),
                             )
                             .await;
-                            let _ = send_json(
+                            let _ = send_turn_json(
                                 sender,
-                                &serde_json::json!({
+                                &turn_id,
+                                serde_json::json!({
                                     "type": "error",
                                     "content": "Internal error occurred",
                                 }),
@@ -959,17 +1006,19 @@ async fn handle_text_message(
                 }
                 Err(e) => {
                     warn!("Streaming setup failed: {e}");
-                    let _ = send_json(
+                    let _ = send_turn_json(
                         sender,
-                        &serde_json::json!({
+                        &turn_id,
+                        serde_json::json!({
                             "type": "typing", "state": "stop",
                         }),
                     )
                     .await;
                     let user_msg = classify_streaming_error(&e);
-                    let _ = send_json(
+                    let _ = send_turn_json(
                         sender,
-                        &serde_json::json!({
+                        &turn_id,
+                        serde_json::json!({
                             "type": "error",
                             "content": user_msg,
                         }),
@@ -1335,14 +1384,16 @@ fn map_stream_event(event: &StreamEvent, verbose: VerboseLevel) -> Option<serde_
 /// Flush accumulated text buffer as a single text_delta event.
 async fn flush_text_buffer(
     sender: &Arc<Mutex<SplitSink<WebSocket, Message>>>,
+    turn_id: &str,
     buffer: &mut String,
 ) -> Result<(), axum::Error> {
     if buffer.is_empty() {
         return Ok(());
     }
-    let result = send_json(
+    let result = send_turn_json(
         sender,
-        &serde_json::json!({
+        turn_id,
+        serde_json::json!({
             "type": "text_delta",
             "content": buffer.as_str(),
         }),
@@ -1350,6 +1401,21 @@ async fn flush_text_buffer(
     .await;
     buffer.clear();
     result
+}
+
+/// Send a JSON value with the current turn ID attached.
+async fn send_turn_json(
+    sender: &Arc<Mutex<SplitSink<WebSocket, Message>>>,
+    turn_id: &str,
+    mut value: serde_json::Value,
+) -> Result<(), axum::Error> {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "turn_id".to_string(),
+            serde_json::Value::String(turn_id.to_string()),
+        );
+    }
+    send_json(sender, &value).await
 }
 
 /// Helper to send a JSON value over WebSocket.
@@ -1540,11 +1606,17 @@ pub fn start_ws_cron_broadcaster(kernel: Arc<OpenFangKernel>) {
                         },
                     ) = event.payload
                     {
+                        // Each cron execution is its own isolated turn. The
+                        // dashboard uses this to avoid mixing scheduled output
+                        // into an active chat turn.
+                        let cron_turn_id = format!("cron-{job_id}-{}", uuid::Uuid::new_v4());
+
                         // Build the trigger message (synthetic user message from cron)
                         let trigger_msg = serde_json::json!({
                             "type": "message",
                             "content": trigger_message,
                             "source": "cron",
+                            "turn_id": cron_turn_id,
                             "job_id": job_id,
                             "job_name": job_name
                         });
@@ -1553,35 +1625,64 @@ pub fn start_ws_cron_broadcaster(kernel: Arc<OpenFangKernel>) {
                         // Send typing start
                         let _ = broadcast_to_ws(
                             agent_id,
-                            serde_json::json!({"state": "start", "type": "typing"}),
+                            serde_json::json!({
+                                "state": "start",
+                                "type": "typing",
+                                "source": "cron",
+                                "turn_id": cron_turn_id,
+                                "job_id": job_id,
+                            }),
                         )
                         .await;
 
                         // Send streaming phase
                         let _ = broadcast_to_ws(
                             agent_id,
-                            serde_json::json!({"detail": null, "phase": "streaming", "type": "phase"}),
+                            serde_json::json!({
+                                "detail": null,
+                                "phase": "streaming",
+                                "type": "phase",
+                                "source": "cron",
+                                "turn_id": cron_turn_id,
+                                "job_id": job_id,
+                            }),
                         )
                         .await;
 
                         // Send text delta (full response since we don't have streaming chunks)
                         let text_delta = serde_json::json!({
                             "content": response,
-                            "type": "text_delta"
+                            "type": "text_delta",
+                            "source": "cron",
+                            "turn_id": cron_turn_id,
+                            "job_id": job_id,
                         });
                         let _ = broadcast_to_ws(agent_id, text_delta).await;
 
                         // Send done phase
                         let _ = broadcast_to_ws(
                             agent_id,
-                            serde_json::json!({"detail": null, "phase": "done", "type": "phase"}),
+                            serde_json::json!({
+                                "detail": null,
+                                "phase": "done",
+                                "type": "phase",
+                                "source": "cron",
+                                "turn_id": cron_turn_id,
+                                "job_id": job_id,
+                            }),
                         )
                         .await;
 
                         // Send typing stop
                         let _ = broadcast_to_ws(
                             agent_id,
-                            serde_json::json!({"state": "stop", "type": "typing"}),
+                            serde_json::json!({
+                                "state": "stop",
+                                "type": "typing",
+                                "source": "cron",
+                                "turn_id": cron_turn_id,
+                                "job_id": job_id,
+                            }),
                         )
                         .await;
 
@@ -1593,7 +1694,10 @@ pub fn start_ws_cron_broadcaster(kernel: Arc<OpenFangKernel>) {
                             "cost_usd": null,
                             "input_tokens": 0,
                             "iterations": 0,
-                            "output_tokens": 0
+                            "output_tokens": 0,
+                            "source": "cron",
+                            "turn_id": cron_turn_id,
+                            "job_id": job_id,
                         });
                         let _ = broadcast_to_ws(agent_id, response_msg).await;
 
@@ -1714,6 +1818,47 @@ mod tests {
         );
         assert_eq!(strip_think_tags("No thinking here"), "No thinking here");
         assert_eq!(strip_think_tags("<think>all thinking</think>"), "");
+    }
+
+    // -----------------------------------------------------------------------
+    // Turn routing / streaming lifecycle
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_map_stream_event_preserves_tool_id() {
+        let start = StreamEvent::ToolUseStart {
+            id: "tool-123".to_string(),
+            name: "file_read".to_string(),
+        };
+        let json = map_stream_event(&start, VerboseLevel::On).expect("tool_start mapped");
+        assert_eq!(json["type"], "tool_start");
+        assert_eq!(json["id"], "tool-123");
+        assert_eq!(json["tool"], "file_read");
+
+        let result = StreamEvent::ToolExecutionResult {
+            id: "tool-123".to_string(),
+            name: "file_read".to_string(),
+            result_preview: "contents".to_string(),
+            is_error: false,
+        };
+        let json = map_stream_event(&result, VerboseLevel::On).expect("tool_result mapped");
+        assert_eq!(json["type"], "tool_result");
+        assert_eq!(json["id"], "tool-123");
+        assert_eq!(json["result"], "contents");
+    }
+
+    #[test]
+    fn test_map_stream_event_does_not_forward_turn_complete() {
+        // TurnComplete is consumed by the stream loop to produce the
+        // authoritative `response`/`silent_complete` event; it must not be
+        // forwarded as a raw dashboard event.
+        let event = StreamEvent::TurnComplete {
+            response: "done".to_string(),
+            silent: false,
+            usage: Default::default(),
+            iterations: 2,
+        };
+        assert!(map_stream_event(&event, VerboseLevel::Full).is_none());
     }
 
     // -----------------------------------------------------------------------
