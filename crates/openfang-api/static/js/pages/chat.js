@@ -8,6 +8,8 @@ function chatPage() {
     messages: [],
     inputText: '',
     sending: false,
+    activeTurn: null,    // { turnId, messageId, cron } for the current chat turn
+    cronTurns: {},       // turnId -> { turnId, messageId, cron, jobId }
     messageQueue: [],    // Queue for messages sent while streaming
     thinkingMode: 'off', // 'off' | 'on' | 'stream'
     _wsAgent: null,
@@ -75,6 +77,105 @@ function chatPage() {
       this.tipTimer = setInterval(function() {
         self.tipIndex = (self.tipIndex + 1) % self.tips.length;
       }, 30000);
+    },
+
+    // ── Turn routing ──
+    _newTurnId: function() {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+      }
+      return 'turn-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+    },
+
+    _findMessageById: function(id) {
+      if (id === null || id === undefined) return null;
+      for (var i = 0; i < this.messages.length; i++) {
+        if (this.messages[i].id === id) return this.messages[i];
+      }
+      return null;
+    },
+
+    _turnForEvent: function(data) {
+      if (data && data.source === 'cron') {
+        var tid = data.turn_id || ('cron-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
+        if (!this.cronTurns[tid]) {
+          this.cronTurns[tid] = { turnId: tid, messageId: null, cron: true, jobId: data.job_id };
+        }
+        return this.cronTurns[tid];
+      }
+      if (!this.activeTurn) {
+        this.activeTurn = {
+          turnId: (data && data.turn_id) || this._newTurnId(),
+          messageId: null,
+          cron: false
+        };
+      }
+      return this.activeTurn;
+    },
+
+    _ensureTurnMessage: function(turn, text, thinking) {
+      var msg = this._findMessageById(turn.messageId);
+      if (msg) return msg;
+      var id = ++msgId;
+      msg = {
+        id: id,
+        role: 'agent',
+        text: text || '',
+        meta: '',
+        thinking: !!thinking,
+        streaming: true,
+        tools: [],
+        ts: Date.now(),
+        _turnId: turn.turnId
+      };
+      this.messages.push(msg);
+      turn.messageId = id;
+      // Scheduled (cron) turns must not yank the user's view while they are
+      // reading or chatting; they still append when the user scrolls down.
+      if (!turn.cron) this.scrollToBottom();
+      return msg;
+    },
+
+    _turnMessages: function(turn) {
+      var out = [];
+      for (var i = 0; i < this.messages.length; i++) {
+        var m = this.messages[i];
+        if (m.role === 'agent' && m._turnId === turn.turnId) out.push(m);
+      }
+      return out;
+    },
+
+    _removeTurnTransients: function(turn, keepId) {
+      for (var i = this.messages.length - 1; i >= 0; i--) {
+        var m = this.messages[i];
+        if (m.id === keepId) continue;
+        if (m._turnId === turn.turnId && (m.thinking || m.streaming)) {
+          this.messages.splice(i, 1);
+        }
+      }
+    },
+
+    _clearTurn: function(turn) {
+      if (!turn) return;
+      if (turn.cron) {
+        delete this.cronTurns[turn.turnId];
+      } else if (this.activeTurn === turn) {
+        this.activeTurn = null;
+      }
+    },
+
+    _findTool: function(msg, data) {
+      if (!msg || !msg.tools) return -1;
+      var id = data && data.id ? String(data.id) : '';
+      if (id) {
+        for (var i = 0; i < msg.tools.length; i++) {
+          if (msg.tools[i]._serverId === id) return i;
+        }
+      }
+      for (var j = msg.tools.length - 1; j >= 0; j--) {
+        if (msg.tools[j].name === data.tool && msg.tools[j].running) return j;
+      }
+      return -1;
     },
 
     // Backward compat helper
@@ -642,6 +743,8 @@ function chatPage() {
 
     async loadSession(agentId) {
       var self = this;
+      this.activeTurn = null;
+      this.cronTurns = {};
       try {
         var data = await OpenFangAPI.get('/api/agents/' + agentId + '/session');
         if (data.messages && data.messages.length) {
@@ -762,6 +865,12 @@ function chatPage() {
     },
 
     handleWsMessage(data) {
+      // Ignore stale events from a previous chat turn. Cron events carry
+      // source=cron and are routed separately via cronTurns.
+      if (data && data.turn_id && data.source !== 'cron' &&
+          this.activeTurn && data.turn_id !== this.activeTurn.turnId) {
+        return;
+      }
       switch (data.type) {
         case 'connected': break;
 
@@ -770,71 +879,75 @@ function chatPage() {
           if (data.content) {
             var meta = data.source === 'cron' ? '[Scheduled: ' + (data.job_name || data.job_id || '') + ']' : '';
             this.messages.push({ id: ++msgId, role: 'user', text: data.content, meta: meta, tools: [], images: [], ts: Date.now() });
+            if (data.source === 'cron' && data.turn_id && !this.cronTurns[data.turn_id]) {
+              this.cronTurns[data.turn_id] = { turnId: data.turn_id, messageId: null, cron: true, jobId: data.job_id };
+            }
             this.scrollToBottom();
           }
           break;
 
         // Legacy thinking event (backward compat)
         case 'thinking':
-          if (!this.messages.length || !this.messages[this.messages.length - 1].thinking) {
-            var thinkLabel = data.level ? 'Thinking (' + data.level + ')...' : 'Processing...';
-            this.messages.push({ id: ++msgId, role: 'agent', text: thinkLabel, meta: '', thinking: true, streaming: true, tools: [] });
-            this.scrollToBottom();
+          var thinkTurn = this._turnForEvent(data);
+          var thinkLabel = data.level ? 'Thinking (' + data.level + ')...' : 'Processing...';
+          var thinkMsg = this._ensureTurnMessage(thinkTurn, thinkLabel, true);
+          if (data.level) {
+            thinkMsg.text = thinkLabel;
+            var thinkIdx = this.messages.indexOf(thinkMsg);
+            if (thinkIdx !== -1) this.messages.splice(thinkIdx, 1, thinkMsg);
+          }
+          if (!thinkTurn.cron) {
             this._resetTypingTimeout();
-          } else if (data.level) {
-            var thinkIdx = this.messages.length - 1;
-            var lastThink = thinkIdx >= 0 ? this.messages[thinkIdx] : null;
-            if (lastThink && lastThink.thinking) {
-              lastThink.text = 'Thinking (' + data.level + ')...';
-              this.messages.splice(thinkIdx, 1, lastThink);
-            }
+            this.scrollToBottom();
           }
           break;
 
         // New typing lifecycle
         case 'typing':
+          var typTurn = this._turnForEvent(data);
           if (data.state === 'start') {
-            if (!this.messages.length || !this.messages[this.messages.length - 1].thinking) {
-              this.messages.push({ id: ++msgId, role: 'agent', text: 'Processing...', meta: '', thinking: true, streaming: true, tools: [] });
-              this.scrollToBottom();
-            }
-            this._resetTypingTimeout();
+            this._ensureTurnMessage(typTurn, 'Processing...', true);
+            if (!typTurn.cron) this._resetTypingTimeout();
           } else if (data.state === 'tool') {
-            var toolTypIdx = this.messages.length - 1;
-            var typingMsg = toolTypIdx >= 0 ? this.messages[toolTypIdx] : null;
-            if (typingMsg && (typingMsg.thinking || typingMsg.streaming)) {
+            var typingMsg = this._ensureTurnMessage(
+              typTurn,
+              'Using ' + (data.tool || 'tool') + '...',
+              true
+            );
+            if (typingMsg.thinking) {
               typingMsg.text = 'Using ' + (data.tool || 'tool') + '...';
-              this.messages.splice(toolTypIdx, 1, typingMsg);
+              var toolTypIdx = this.messages.indexOf(typingMsg);
+              if (toolTypIdx !== -1) this.messages.splice(toolTypIdx, 1, typingMsg);
             }
-            this._resetTypingTimeout();
+            if (!typTurn.cron) this._resetTypingTimeout();
           } else if (data.state === 'stop') {
-            this._clearTypingTimeout();
+            if (!typTurn.cron) this._clearTypingTimeout();
           }
           break;
 
         case 'phase':
-          // Show tool/phase progress so the user sees the agent is working
-          var phaseIdx = this.messages.length - 1;
-          var phaseMsg = phaseIdx >= 0 ? this.messages[phaseIdx] : null;
-          if (phaseMsg && (phaseMsg.thinking || phaseMsg.streaming)) {
-            // Skip phases that have no user-meaningful display text — "streaming"
-            // and "done" are lifecycle signals, not status to show in the chat bubble.
-            if (data.phase === 'streaming' || data.phase === 'done') {
-              break;
-            }
-            // Context warning: show prominently as a separate system message
-            if (data.phase === 'context_warning') {
-              var cwDetail = data.detail || 'Context limit reached.';
-              this.messages.push({ id: ++msgId, role: 'system', text: cwDetail, meta: '', tools: [] });
-            } else if (data.phase === 'thinking' && this.thinkingMode === 'stream') {
-              // Stream reasoning tokens to a collapsible panel
+          // Skip phases that have no user-meaningful display text.
+          if (data.phase === 'streaming' || data.phase === 'done') {
+            break;
+          }
+
+          var phaseTurn = this._turnForEvent(data);
+
+          // Context warning: show prominently as a separate system message.
+          if (data.phase === 'context_warning') {
+            var cwDetail = data.detail || 'Context limit reached.';
+            this.messages.push({ id: ++msgId, role: 'system', text: cwDetail, meta: '', tools: [], ts: Date.now() });
+            if (!phaseTurn.cron) this.scrollToBottom();
+            break;
+          }
+
+          var phaseMsg = this._ensureTurnMessage(phaseTurn, 'Working...', true);
+          if (phaseMsg.thinking || phaseMsg.streaming) {
+            if (data.phase === 'thinking' && this.thinkingMode === 'stream' && phaseMsg.thinking) {
               if (!phaseMsg._reasoning) phaseMsg._reasoning = '';
               phaseMsg._reasoning += (data.detail || '') + '\n';
               phaseMsg.text = '<details><summary>Reasoning...</summary>\n\n' + phaseMsg._reasoning + '</details>';
-              this.messages.splice(phaseIdx, 1, phaseMsg);
             } else if (phaseMsg.thinking) {
-              // Only update text on messages still in thinking state (not yet
-              // receiving streamed content) to avoid overwriting accumulated text.
               var phaseDetail;
               if (data.phase === 'tool_use') {
                 phaseDetail = 'Using ' + (data.detail || 'tool') + '...';
@@ -844,95 +957,130 @@ function chatPage() {
                 phaseDetail = data.detail || 'Working...';
               }
               phaseMsg.text = phaseDetail;
-              this.messages.splice(phaseIdx, 1, phaseMsg);
             }
+            var phaseIdx = this.messages.indexOf(phaseMsg);
+            if (phaseIdx !== -1) this.messages.splice(phaseIdx, 1, phaseMsg);
           }
-          this.scrollToBottom();
+          if (!phaseTurn.cron) this.scrollToBottom();
           break;
 
         case 'text_delta':
-          var lastIdx = this.messages.length - 1;
-          var last = lastIdx >= 0 ? this.messages[lastIdx] : null;
-          if (last && last.streaming) {
-            if (last.thinking) { last.text = ''; last.thinking = false; }
-            // If we already detected a text-based tool call, skip further text
-            if (last._toolTextDetected) break;
-            last.text += data.content;
-            // Detect function-call patterns streamed as text and convert to tool cards
-            var fcIdx = last.text.search(/\w+<\/function[=,>]/);
-            if (fcIdx === -1) fcIdx = last.text.search(/<function=\w+>/);
-            if (fcIdx !== -1) {
-              var fcPart = last.text.substring(fcIdx);
-              var toolMatch = fcPart.match(/^(\w+)<\/function/) || fcPart.match(/^<function=(\w+)>/);
-              last.text = last.text.substring(0, fcIdx).trim();
-              last._toolTextDetected = true;
-              if (toolMatch) {
-                if (!last.tools) last.tools = [];
-                var inputMatch = fcPart.match(/[=,>]\s*(\{[\s\S]*)/);
-                last.tools.push({
-                  id: toolMatch[1] + '-txt-' + Date.now(),
-                  name: toolMatch[1],
-                  running: true,
-                  expanded: true,
-                  input: inputMatch ? inputMatch[1].replace(/<\/function>?\s*$/, '').trim() : '',
-                  result: '',
-                  is_error: false
-                });
-              }
+          var tdTurn = this._turnForEvent(data);
+          var tdMsg = this._ensureTurnMessage(tdTurn, '', false);
+          if (tdMsg.thinking) { tdMsg.text = ''; tdMsg.thinking = false; }
+          // If we already detected a text-based tool call, skip further text
+          if (tdMsg._toolTextDetected) break;
+          tdMsg.text += data.content || '';
+          // Detect function-call patterns streamed as text and convert to tool cards
+          var fcIdx = tdMsg.text.search(/\w+<\/function[=,>]/);
+          if (fcIdx === -1) fcIdx = tdMsg.text.search(/<function=\w+>/);
+          if (fcIdx !== -1) {
+            var fcPart = tdMsg.text.substring(fcIdx);
+            var toolMatch = fcPart.match(/^(\w+)<\/function/) || fcPart.match(/^<function=(\w+)>/);
+            tdMsg.text = tdMsg.text.substring(0, fcIdx).trim();
+            tdMsg._toolTextDetected = true;
+            if (toolMatch) {
+              if (!tdMsg.tools) tdMsg.tools = [];
+              var inputMatch = fcPart.match(/[=,>]\s*(\{[\s\S]*)/);
+              tdMsg.tools.push({
+                id: toolMatch[1] + '-txt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+                _serverId: null,
+                name: toolMatch[1],
+                running: true,
+                expanded: true,
+                input: inputMatch ? inputMatch[1].replace(/<\/function>?\s*$/, '').trim() : '',
+                result: '',
+                is_error: false
+              });
             }
-            this.tokenCount = Math.round(last.text.length / 4);
-            // Force Alpine reactivity: splice-in-place so x-for re-renders
-            // this item. Direct property mutation on array elements may not
-            // trigger DOM updates from async WebSocket callbacks.
-            this.messages.splice(lastIdx, 1, last);
-          } else {
-            this.messages.push({ id: ++msgId, role: 'agent', text: data.content, meta: '', streaming: true, tools: [] });
           }
-          this.scrollToBottom();
+          if (!tdTurn.cron) this.tokenCount = Math.round(tdMsg.text.length / 4);
+          // Force Alpine reactivity: splice-in-place so x-for re-renders
+          // this item. Direct property mutation on array elements may not
+          // trigger DOM updates from async WebSocket callbacks.
+          var tdIdx = this.messages.indexOf(tdMsg);
+          if (tdIdx !== -1) this.messages.splice(tdIdx, 1, tdMsg);
+          if (!tdTurn.cron) this.scrollToBottom();
           break;
 
         case 'tool_start':
-          var tsIdx = this.messages.length - 1;
-          var lastMsg = tsIdx >= 0 ? this.messages[tsIdx] : null;
-          if (lastMsg && lastMsg.streaming) {
-            if (!lastMsg.tools) lastMsg.tools = [];
-            lastMsg.tools.push({ id: data.tool + '-' + Date.now(), name: data.tool, running: true, expanded: true, input: '', result: '', is_error: false });
-            this.messages.splice(tsIdx, 1, lastMsg);
+          var tsTurn = this._turnForEvent(data);
+          var tsMsg = this._ensureTurnMessage(tsTurn, '', false);
+          if (!tsMsg.tools) tsMsg.tools = [];
+          var tsId = data.id
+            ? String(data.id)
+            : (data.tool + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7));
+          var tsExisting = -1;
+          if (data.id) {
+            for (var tsi = 0; tsi < tsMsg.tools.length; tsi++) {
+              if (tsMsg.tools[tsi]._serverId === tsId) { tsExisting = tsi; break; }
+            }
           }
-          this.scrollToBottom();
+          if (tsExisting === -1) {
+            tsMsg.tools.push({
+              id: tsId,
+              _serverId: data.id ? tsId : null,
+              name: data.tool,
+              running: true,
+              expanded: true,
+              input: '',
+              result: '',
+              is_error: false
+            });
+          }
+          var tsIdx = this.messages.indexOf(tsMsg);
+          if (tsIdx !== -1) this.messages.splice(tsIdx, 1, tsMsg);
+          if (!tsTurn.cron) this.scrollToBottom();
           break;
 
         case 'tool_end':
           // Tool call parsed by LLM — update tool card with input params
-          var teIdx = this.messages.length - 1;
-          var lastMsg2 = teIdx >= 0 ? this.messages[teIdx] : null;
-          if (lastMsg2 && lastMsg2.tools) {
-            for (var ti = lastMsg2.tools.length - 1; ti >= 0; ti--) {
-              if (lastMsg2.tools[ti].name === data.tool && lastMsg2.tools[ti].running) {
-                lastMsg2.tools[ti].input = data.input || '';
-                break;
-              }
+          var teTurn = this._turnForEvent(data);
+          var teMsg = this._findMessageById(teTurn.messageId) ||
+            this._ensureTurnMessage(teTurn, '', false);
+          if (teMsg && teMsg.tools) {
+            var teTool = this._findTool(teMsg, data);
+            if (teTool !== -1) {
+              // Replace the tool object rather than mutating it so Alpine
+              // reliably re-renders the input preview.
+              var teUpdated = Object.assign({}, teMsg.tools[teTool], {
+                input: data.input || ''
+              });
+              var teTools = teMsg.tools.slice();
+              teTools.splice(teTool, 1, teUpdated);
+              var teNewMsg = Object.assign({}, teMsg, { tools: teTools });
+              var teIdx = this.messages.indexOf(teMsg);
+              if (teIdx !== -1) this.messages.splice(teIdx, 1, teNewMsg);
             }
-            this.messages.splice(teIdx, 1, lastMsg2);
           }
           break;
 
         case 'tool_result':
           // Tool execution completed — update tool card with result
-          var trIdx = this.messages.length - 1;
-          var lastMsg3 = trIdx >= 0 ? this.messages[trIdx] : null;
-          if (lastMsg3 && lastMsg3.tools) {
-            for (var ri = lastMsg3.tools.length - 1; ri >= 0; ri--) {
-              if (lastMsg3.tools[ri].name === data.tool && lastMsg3.tools[ri].running) {
-                // Replace the nested tool object instead of mutating it.
-                // Alpine does not reliably re-render x-if/x-for when a new
-                // property (such as _audioUrl) is added to an existing tool
-                // object, which made TTS players appear only after a reload.
-                var updatedTool = Object.assign({}, lastMsg3.tools[ri], {
-                  running: false,
-                  result: data.result || '',
-                  is_error: !!data.is_error
-                });
+          var trTurn = this._turnForEvent(data);
+          var trMsg = this._findMessageById(trTurn.messageId) ||
+            this._ensureTurnMessage(trTurn, '', false);
+          if (!trMsg.tools) trMsg.tools = [];
+          var trIdx = this._findTool(trMsg, data);
+          var toolBase = trIdx !== -1 ? trMsg.tools[trIdx] : {
+            id: data.id ? String(data.id) : (data.tool + '-result-' + Date.now()),
+            _serverId: data.id ? String(data.id) : null,
+            name: data.tool,
+            running: true,
+            expanded: true,
+            input: '',
+            result: '',
+            is_error: false
+          };
+          // Replace the nested tool object instead of mutating it.
+          // Alpine does not reliably re-render x-if/x-for when a new
+          // property (such as _audioUrl) is added to an existing tool
+          // object, which made TTS players appear only after a reload.
+          var updatedTool = Object.assign({}, toolBase, {
+            running: false,
+            result: data.result || '',
+            is_error: !!data.is_error
+          });
 
                 // Extract image URLs from image_generate or browser_screenshot results
                 if ((data.tool === 'image_generate' || data.tool === 'browser_screenshot') && !data.is_error) {
@@ -976,18 +1124,20 @@ function chatPage() {
                   } catch(e) { /* not JSON */ }
                 }
 
-                // Change the key so x-for rebuilds the card and its x-if
-                // blocks see the newly added URLs immediately.
-                updatedTool.id = (updatedTool.id || updatedTool.name) + '-done';
-                var newTools = lastMsg3.tools.slice();
-                newTools.splice(ri, 1, updatedTool);
-                var newMsg = Object.assign({}, lastMsg3, { tools: newTools });
-                this.messages.splice(trIdx, 1, newMsg);
-                break;
-              }
-            }
+          // Change the key so x-for rebuilds the card and its x-if
+          // blocks see the newly added URLs immediately.
+          updatedTool.id = (updatedTool._serverId || updatedTool.id || updatedTool.name) + '-done';
+          var newTools;
+          if (trIdx !== -1) {
+            newTools = trMsg.tools.slice();
+            newTools.splice(trIdx, 1, updatedTool);
+          } else {
+            newTools = trMsg.tools.concat([updatedTool]);
           }
-          this.scrollToBottom();
+          var newMsg = Object.assign({}, trMsg, { tools: newTools });
+          var trMsgIdx = this.messages.indexOf(trMsg);
+          if (trMsgIdx !== -1) this.messages.splice(trMsgIdx, 1, newMsg);
+          if (!trTurn.cron) this.scrollToBottom();
           break;
 
         case 'response':
@@ -996,32 +1146,34 @@ function chatPage() {
           if (data.context_pressure) {
             this.contextPressure = data.context_pressure;
           }
-          // Finalize the streaming message in place instead of removing it
-          // and pushing a replacement. The message list is keyed by msg.id,
-          // so replacing it tears down the tool card DOM — including a TTS
-          // <audio> element that may still be playing.
+
+          var respTurn = this._turnForEvent(data);
+          var turnMsgs = this._turnMessages(respTurn);
+          var keep = this._findMessageById(respTurn.messageId);
+          if (!keep && turnMsgs.length) keep = turnMsgs[turnMsgs.length - 1];
+          if (!keep) keep = this._ensureTurnMessage(respTurn, '', false);
+
           var streamedText = '';
-          var streamers = [];
-          this.messages.forEach(function(m) {
-            if (m.streaming && m.role === 'agent') {
-              if (!m.thinking) streamedText += m.text || '';
-              streamers.push(m);
-            }
+          turnMsgs.forEach(function(m) {
+            if (m !== keep && !m.thinking) streamedText += m.text || '';
           });
-          var keep = streamers.length ? streamers[streamers.length - 1] : null;
-          // Fold tool cards from any earlier streamed messages into the one
-          // we keep. In the normal one-message-per-turn flow this is a no-op.
-          if (keep) {
-            var extraTools = [];
-            streamers.forEach(function(m) {
-              if (m !== keep) extraTools = extraTools.concat(m.tools || []);
+          if (!streamedText && !keep.thinking) streamedText = keep.text || '';
+
+          // Merge tool cards from any other messages in this turn into keep.
+          if (!keep.tools) keep.tools = [];
+          var keepIds = {};
+          keep.tools.forEach(function(t) { keepIds[t.id] = true; });
+          turnMsgs.forEach(function(m) {
+            if (m === keep) return;
+            (m.tools || []).forEach(function(t) {
+              if (!keepIds[t.id]) {
+                keep.tools.push(t);
+                keepIds[t.id] = true;
+              }
             });
-            if (extraTools.length) {
-              keep.tools = extraTools.concat(keep.tools || []);
-            }
-          }
-          var streamedTools = keep ? (keep.tools || []) : [];
-          streamedTools.forEach(function(t) {
+          });
+
+          keep.tools.forEach(function(t) {
             t.running = false;
             // The live TTS element already autoplayed when the result
             // arrived; clear the flag so a re-render cannot restart it.
@@ -1032,92 +1184,144 @@ function chatPage() {
               t.is_error = true;
             }
           });
+
           var meta = (data.input_tokens || 0) + ' in / ' + (data.output_tokens || 0) + ' out';
           if (data.cost_usd != null) meta += ' | $' + data.cost_usd.toFixed(4);
           if (data.iterations) meta += ' | ' + data.iterations + ' iter';
           if (data.fallback_model) meta += ' | fallback: ' + data.fallback_model;
-          // Use server response if non-empty, otherwise preserve accumulated streamed text
-          var finalText = (data.content && data.content.trim()) ? data.content : streamedText;
+          // Choose the final text. The server's content is the authoritative
+          // final assistant message, but it does not include narration emitted
+          // in earlier tool-use iterations of the same turn. If the streamed
+          // buffer already ends with that final message (or the server content
+          // is a synthetic "no summary" fallback), keep the fuller streamed
+          // text so narration + tools + response stay in one bubble.
+          var serverText = (data.content && data.content.trim()) ? data.content.trim() : '';
+          var streamedKeep = keep.text || '';
+          var finalText;
+          if (serverText) {
+            var streamedTrim = streamedKeep.trim();
+            var syntheticFallback =
+              serverText.indexOf('did not produce a text summary') !== -1 ||
+              serverText.indexOf('returned no text response') !== -1 ||
+              serverText.indexOf('returned an empty response') !== -1;
+            if (streamedTrim && streamedTrim !== serverText &&
+                (streamedTrim.endsWith(serverText) || syntheticFallback)) {
+              finalText = streamedKeep;
+            } else {
+              finalText = data.content;
+            }
+          } else {
+            finalText = streamedText || streamedKeep;
+          }
           // Strip raw function-call JSON that some models leak as text
           finalText = this.sanitizeToolText(finalText);
-          if (keep) {
-            keep.text = finalText;
-            keep.meta = meta;
-            keep.thinking = false;
-            keep.streaming = false;
-            keep.ts = Date.now();
+
+          keep.text = finalText;
+          keep.meta = meta;
+          keep.thinking = false;
+          keep.streaming = false;
+          keep.ts = Date.now();
+          keep._turnId = respTurn.turnId;
+
+          this._removeTurnTransients(respTurn, keep.id);
+          var keepIdx = this.messages.indexOf(keep);
+          if (keepIdx !== -1) this.messages.splice(keepIdx, 1, keep);
+
+          var isCronResponse = !!respTurn.cron;
+          this._clearTurn(respTurn);
+          if (!isCronResponse) {
+            this.sending = false;
+            this.tokenCount = 0;
+            var self3 = this;
+            this.$nextTick(function() {
+              var el = document.getElementById('msg-input'); if (el) el.focus();
+              self3._processQueue();
+            });
           }
-          // Drop transient messages, but never the one we just finalized.
-          for (var rmi = this.messages.length - 1; rmi >= 0; rmi--) {
-            var rm = this.messages[rmi];
-            if (keep && rm.id === keep.id) continue;
-            if (rm.thinking || rm.streaming) this.messages.splice(rmi, 1);
-          }
-          if (keep) {
-            // Splice-in-place so Alpine re-evaluates the bindings while
-            // keeping the same keyed DOM node (and its audio element).
-            var keepIdx = this.messages.indexOf(keep);
-            if (keepIdx !== -1) this.messages.splice(keepIdx, 1, keep);
-          } else {
-            this.messages.push({ id: ++msgId, role: 'agent', text: finalText, meta: meta, tools: streamedTools, ts: Date.now() });
-          }
-          this.sending = false;
-          this.tokenCount = 0;
           this.scrollToBottom();
-          var self3 = this;
-          this.$nextTick(function() {
-            var el = document.getElementById('msg-input'); if (el) el.focus();
-            self3._processQueue();
-          });
           break;
 
         case 'silent_complete':
           // Agent intentionally chose not to reply (NO_REPLY)
           this._clearTypingTimeout();
-          // Preserve the streaming message only if it holds tool cards. This
-          // keeps a TTS <audio> element (and its playback) alive while still
-          // suppressing an empty chat bubble.
-          var silentKeep = null;
-          this.messages.forEach(function(m) {
-            if (m.streaming && m.role === 'agent') silentKeep = m;
-          });
-          if (!silentKeep || !silentKeep.tools || !silentKeep.tools.length) {
-            silentKeep = null;
-          }
+          var silentTurn = this._turnForEvent(data);
+          var silentMsgs = this._turnMessages(silentTurn);
+          var silentKeep = this._findMessageById(silentTurn.messageId);
+          if (!silentKeep && silentMsgs.length) silentKeep = silentMsgs[silentMsgs.length - 1];
+
+          // Preserve the turn message only if it holds tool cards. This keeps
+          // a TTS <audio> element (and its playback) alive while suppressing
+          // an empty chat bubble.
           if (silentKeep) {
+            if (!silentKeep.tools) silentKeep.tools = [];
+            var silentIds = {};
+            silentKeep.tools.forEach(function(t) { silentIds[t.id] = true; });
+            silentMsgs.forEach(function(m) {
+              if (m === silentKeep) return;
+              (m.tools || []).forEach(function(t) {
+                if (!silentIds[t.id]) {
+                  silentKeep.tools.push(t);
+                  silentIds[t.id] = true;
+                }
+              });
+            });
+          }
+          if (!silentKeep || !silentKeep.tools || !silentKeep.tools.length) {
+            this._removeTurnTransients(silentTurn, null);
+            silentKeep = null;
+          } else {
             silentKeep.text = '';
             silentKeep.thinking = false;
             silentKeep.streaming = false;
             silentKeep.ts = Date.now();
-          }
-          for (var smi = this.messages.length - 1; smi >= 0; smi--) {
-            var sm = this.messages[smi];
-            if (silentKeep && sm.id === silentKeep.id) continue;
-            if (sm.thinking || sm.streaming) this.messages.splice(smi, 1);
-          }
-          if (silentKeep) {
+            silentKeep._turnId = silentTurn.turnId;
+            this._removeTurnTransients(silentTurn, silentKeep.id);
             var silentIdx = this.messages.indexOf(silentKeep);
             if (silentIdx !== -1) this.messages.splice(silentIdx, 1, silentKeep);
           }
-          this.sending = false;
-          this.tokenCount = 0;
-          // No message bubble added — the agent was silent
-          var selfSilent = this;
-          this.$nextTick(function() { selfSilent._processQueue(); });
+
+          var isCronSilent = !!silentTurn.cron;
+          this._clearTurn(silentTurn);
+          if (!isCronSilent) {
+            this.sending = false;
+            this.tokenCount = 0;
+            // No message bubble added — the agent was silent
+            var selfSilent = this;
+            this.$nextTick(function() { selfSilent._processQueue(); });
+          }
           break;
 
         case 'error':
           this._clearTypingTimeout();
-          this.messages = this.messages.filter(function(m) { return !m.thinking && !m.streaming; });
-          this.messages.push({ id: ++msgId, role: 'system', text: 'Error: ' + data.content, meta: '', tools: [], ts: Date.now() });
-          this.sending = false;
-          this.tokenCount = 0;
-          this.scrollToBottom();
-          var self2 = this;
-          this.$nextTick(function() {
-            var el = document.getElementById('msg-input'); if (el) el.focus();
-            self2._processQueue();
+          var errTurn = null;
+          if (data.source === 'cron') {
+            errTurn = this._turnForEvent(data);
+          } else if (this.activeTurn) {
+            errTurn = this.activeTurn;
+          }
+          if (errTurn) {
+            this._removeTurnTransients(errTurn, null);
+            this._clearTurn(errTurn);
+          }
+          this.messages.push({
+            id: ++msgId,
+            role: 'system',
+            text: 'Error: ' + data.content,
+            meta: '',
+            tools: [],
+            ts: Date.now(),
+            _turnId: errTurn ? errTurn.turnId : null
           });
+          if (!errTurn || !errTurn.cron) {
+            this.sending = false;
+            this.tokenCount = 0;
+            var self2 = this;
+            this.$nextTick(function() {
+              var el = document.getElementById('msg-input'); if (el) el.focus();
+              self2._processQueue();
+            });
+          }
+          this.scrollToBottom();
           break;
 
         case 'agents_updated':
@@ -1144,7 +1348,16 @@ function chatPage() {
           canvasHtml += '<span style="opacity:0.5;font-size:0.8em;">' + (data.canvas_id || '').substring(0, 8) + '</span></div>';
           canvasHtml += '<iframe sandbox="allow-scripts" srcdoc="' + (data.html || '').replace(/"/g, '&quot;') + '" ';
           canvasHtml += 'style="width:100%;min-height:300px;border:none;background:#fff;" loading="lazy"></iframe></div>';
-          this.messages.push({ id: ++msgId, role: 'agent', text: canvasHtml, meta: 'canvas', isHtml: true, tools: [] });
+          this.messages.push({
+            id: ++msgId,
+            role: 'agent',
+            text: canvasHtml,
+            meta: 'canvas',
+            isHtml: true,
+            tools: [],
+            ts: Date.now(),
+            _turnId: data.turn_id || (this.activeTurn ? this.activeTurn.turnId : null)
+          });
           this.scrollToBottom();
           break;
 
@@ -1249,12 +1462,26 @@ function chatPage() {
 
     async _sendPayload(finalText, uploadedFiles, msgImages) {
       this.sending = true;
+      var turnId = this._newTurnId();
+      this.activeTurn = { turnId: turnId, messageId: null, cron: false };
 
       // Try WebSocket first
-      var wsPayload = { type: 'message', content: finalText };
+      var wsPayload = { type: 'message', content: finalText, turn_id: turnId };
       if (uploadedFiles && uploadedFiles.length) wsPayload.attachments = uploadedFiles;
       if (OpenFangAPI.wsSend(wsPayload)) {
-        this.messages.push({ id: ++msgId, role: 'agent', text: '', meta: '', thinking: true, streaming: true, tools: [], ts: Date.now() });
+        var placeholder = {
+          id: ++msgId,
+          role: 'agent',
+          text: '',
+          meta: '',
+          thinking: true,
+          streaming: true,
+          tools: [],
+          ts: Date.now(),
+          _turnId: turnId
+        };
+        this.messages.push(placeholder);
+        this.activeTurn.messageId = placeholder.id;
         this.scrollToBottom();
         return;
       }
@@ -1264,22 +1491,61 @@ function chatPage() {
       if (!OpenFangAPI.isWsConnected()) {
         OpenFangToast.info(t('chat.using_http_mode'));
       }
-      this.messages.push({ id: ++msgId, role: 'agent', text: '', meta: '', thinking: true, tools: [], ts: Date.now() });
+      var httpPlaceholder = {
+        id: ++msgId,
+        role: 'agent',
+        text: '',
+        meta: '',
+        thinking: true,
+        streaming: true,
+        tools: [],
+        ts: Date.now(),
+        _turnId: turnId
+      };
+      this.messages.push(httpPlaceholder);
+      this.activeTurn.messageId = httpPlaceholder.id;
       this.scrollToBottom();
 
       try {
         var httpBody = { message: finalText };
         if (uploadedFiles && uploadedFiles.length) httpBody.attachments = uploadedFiles;
         var res = await OpenFangAPI.post('/api/agents/' + this.currentAgent.id + '/message', httpBody);
-        this.messages = this.messages.filter(function(m) { return !m.thinking; });
         var httpMeta = (res.input_tokens || 0) + ' in / ' + (res.output_tokens || 0) + ' out';
         if (res.cost_usd != null) httpMeta += ' | $' + res.cost_usd.toFixed(4);
         if (res.iterations) httpMeta += ' | ' + res.iterations + ' iter';
-        this.messages.push({ id: ++msgId, role: 'agent', text: res.response, meta: httpMeta, tools: [], ts: Date.now() });
+        var httpKeep = this._findMessageById(this.activeTurn.messageId);
+        if (httpKeep) {
+          httpKeep.text = res.response;
+          httpKeep.meta = httpMeta;
+          httpKeep.thinking = false;
+          httpKeep.streaming = false;
+          httpKeep.ts = Date.now();
+          var httpIdx = this.messages.indexOf(httpKeep);
+          if (httpIdx !== -1) this.messages.splice(httpIdx, 1, httpKeep);
+        } else {
+          this.messages.push({
+            id: ++msgId,
+            role: 'agent',
+            text: res.response,
+            meta: httpMeta,
+            tools: [],
+            ts: Date.now(),
+            _turnId: turnId
+          });
+        }
       } catch(e) {
-        this.messages = this.messages.filter(function(m) { return !m.thinking; });
-        this.messages.push({ id: ++msgId, role: 'system', text: 'Error: ' + e.message, meta: '', tools: [], ts: Date.now() });
+        this._removeTurnTransients(this.activeTurn, null);
+        this.messages.push({
+          id: ++msgId,
+          role: 'system',
+          text: 'Error: ' + e.message,
+          meta: '',
+          tools: [],
+          ts: Date.now(),
+          _turnId: turnId
+        });
       }
+      this.activeTurn = null;
       this.sending = false;
       this.scrollToBottom();
       // Process next queued message

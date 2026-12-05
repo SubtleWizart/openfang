@@ -141,6 +141,17 @@ pub enum StreamEvent {
         result_preview: String,
         is_error: bool,
     },
+    /// Authoritative end of an agent turn.
+    ///
+    /// Emitted by the kernel after the agent loop returns, before post-processing.
+    /// The dashboard uses this instead of guessing the final response from
+    /// accumulated streamed text (which misclassifies tool-only turns as silent).
+    TurnComplete {
+        response: String,
+        silent: bool,
+        usage: TokenUsage,
+        iterations: u32,
+    },
 }
 
 /// Trait for LLM drivers.

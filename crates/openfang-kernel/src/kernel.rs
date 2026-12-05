@@ -2082,6 +2082,14 @@ impl OpenFangKernel {
                                 usage: result.total_usage,
                             })
                             .await;
+                        let _ = tx
+                            .send(StreamEvent::TurnComplete {
+                                response: result.response.clone(),
+                                silent: result.silent,
+                                usage: result.total_usage,
+                                iterations: result.iterations,
+                            })
+                            .await;
                         kernel_clone
                             .scheduler
                             .record_usage(agent_id, &result.total_usage);
@@ -2403,6 +2411,7 @@ impl OpenFangKernel {
                     let _ = phase_tx.try_send(event);
                 });
 
+            let final_tx = tx.clone();
             let result = run_agent_loop_streaming(
                 &manifest,
                 &message_owned,
@@ -2451,6 +2460,18 @@ impl OpenFangKernel {
 
             match result {
                 Ok(result) => {
+                    // Authoritative turn result — send before post-processing so the
+                    // dashboard can finalize immediately with the exact response
+                    // and silent flag instead of guessing from accumulated text.
+                    let _ = final_tx
+                        .send(StreamEvent::TurnComplete {
+                            response: result.response.clone(),
+                            silent: result.silent,
+                            usage: result.total_usage,
+                            iterations: result.iterations,
+                        })
+                        .await;
+
                     // Append new messages to canonical session for cross-channel memory
                     if session.messages.len() > messages_before {
                         let new_messages = session.messages[messages_before..].to_vec();
@@ -2526,6 +2547,10 @@ impl OpenFangKernel {
                 Err(e) => {
                     kernel_clone.supervisor.record_panic();
                     warn!(agent_id = %agent_id, error = %e, "Streaming agent loop failed");
+                    // Deliberately do NOT emit TurnComplete here. The caller
+                    // surfaces this failure through the `error` event on the
+                    // agent-loop handle; emitting a synthetic response would
+                    // render a second, bogus agent bubble alongside it.
                     Err(KernelError::OpenFang(e))
                 }
             }
